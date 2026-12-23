@@ -676,12 +676,19 @@ class AALensOverlayService : Service() {
         }
         root.addView(controlBar, barParams)
 
+        val minCardWidth = minOf(dpToPx(130), (screenW - dpToPx(16)).coerceAtLeast(1))
+        val minLeft = dpToPx(6)
+        val maxLeft = (screenW - minCardWidth - dpToPx(8)).coerceAtLeast(minLeft)
+        val minTop = dpToPx(96).coerceAtMost((screenH - dpToPx(40)).coerceAtLeast(0))
+        val maxTop = (screenH - dpToPx(80)).coerceAtLeast(minTop)
+
         scanResult.blocks.forEach { block ->
             val card = buildOverlayBlockCard(block, targetLangCode, bengaliTypeface)
-            val leftPx = (block.normalizedBounds.left * screenW).toInt().coerceIn(dpToPx(6), screenW - dpToPx(120))
-            val topPx = (block.normalizedBounds.top * screenH).toInt().coerceIn(dpToPx(96), screenH - dpToPx(80))
+            val leftPx = (block.normalizedBounds.left * screenW).toInt().coerceIn(minLeft, maxLeft)
+            val topPx = (block.normalizedBounds.top * screenH).toInt().coerceIn(minTop, maxTop)
+            val maxAvailWidth = (screenW - leftPx - dpToPx(8)).coerceAtLeast(minCardWidth)
             val maxCardWidth = ((block.normalizedBounds.width() * screenW).toInt() + dpToPx(24))
-                .coerceIn(dpToPx(130), screenW - leftPx - dpToPx(8))
+                .coerceIn(minCardWidth, maxAvailWidth)
 
             val cardParams = FrameLayout.LayoutParams(
                 maxCardWidth,
