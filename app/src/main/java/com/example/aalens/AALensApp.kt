@@ -229,6 +229,9 @@ fun AALensApp(
                                 onSelectTargetLanguage = viewModel::setTargetLanguage,
                                 onClearText = viewModel::clearTranslator,
                                 onToggleFavorite = viewModel::toggleCurrentFavorite,
+                                onToggleHistoryFavorite = viewModel::toggleHistoryFavorite,
+                                onClearNonFavoriteHistory = viewModel::clearNonFavoriteHistory,
+                                onSpeakCustomText = viewModel::speakCustomText,
                                 onHistoryItemClick = viewModel::loadHistoryItem,
                                 onDeleteHistoryItem = viewModel::deleteHistoryEntry,
                                 onNavigateToScreenScan = { navigateToTab(AALensDestination.ScreenScan) },
@@ -269,10 +272,13 @@ fun AALensApp(
                                 downloadedModels = downloadedModels,
                                 downloadingModels = downloadingModels,
                                 onDownloadPack = viewModel::downloadLanguagePack,
+                                onDownloadRecommendedEnBn = viewModel::downloadRecommendedEnBnBundle,
                                 onDeletePack = viewModel::deleteLanguagePack,
                                 onSetAutoDecodeBijoy = viewModel::setAutoDecodeBijoy,
                                 onSetOfflineOnly = viewModel::setOfflineOnlyMode,
-                                onSetBijoyOnlyOutput = viewModel::setBijoyOnlyOutput
+                                onSetBijoyOnlyOutput = viewModel::setBijoyOnlyOutput,
+                                onSetInstantTranslate = viewModel::setInstantTranslateEnabled,
+                                onSetThemeMode = viewModel::setThemeMode
                             )
                         }
                     }

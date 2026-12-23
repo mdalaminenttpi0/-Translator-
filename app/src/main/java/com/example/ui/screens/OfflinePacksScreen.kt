@@ -53,10 +53,13 @@ fun OfflinePacksScreen(
     downloadedModels: Set<String>,
     downloadingModels: Set<String>,
     onDownloadPack: (String) -> Unit,
+    onDownloadRecommendedEnBn: () -> Unit,
     onDeletePack: (String) -> Unit,
     onSetAutoDecodeBijoy: (Boolean) -> Unit,
     onSetOfflineOnly: (Boolean) -> Unit,
     onSetBijoyOnlyOutput: (Boolean) -> Unit,
+    onSetInstantTranslate: (Boolean) -> Unit,
+    onSetThemeMode: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -127,6 +130,34 @@ fun OfflinePacksScreen(
                         }
                     }
 
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+                    SettingToggleRow(
+                        title = "Instant Live Typing Translation",
+                        subtitle = "Automatically translate as you type or paste without extra clicks",
+                        checked = preferences.instantTranslateEnabled,
+                        onCheckedChange = onSetInstantTranslate,
+                        testTag = "toggle_instant_translate"
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "App Theme Appearance",
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            listOf("SYSTEM" to "System", "LIGHT" to "Light", "DARK" to "Dark").forEach { (modeKey, label) ->
+                                FilterChip(
+                                    selected = preferences.themeMode == modeKey,
+                                    onClick = { onSetThemeMode(modeKey) },
+                                    label = { Text(label) },
+                                    modifier = Modifier.testTag("theme_chip_$modeKey")
+                                )
+                            }
+                        }
+                    }
                     HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
                     SettingToggleRow(
                         title = "Auto-Detect Bijoy Input",
@@ -212,6 +243,39 @@ fun OfflinePacksScreen(
                     icon = Icons.Rounded.CloudDone,
                     tint = EmeraldOffline
                 )
+            }
+
+            if ("en" !in downloadedModels || "bn" !in downloadedModels) {
+                val bundleDownloading = "en" in downloadingModels || "bn" in downloadingModels
+                Tactile3DCard(
+                    containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                    contentPadding = PaddingValues(14.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                            Text(
+                                text = "Essential Offline Bundle (EN + BN)",
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                            Text(
+                                text = "One tap to make Bangla <-> English text & screen translation 100% offline.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = onDownloadRecommendedEnBn,
+                            enabled = !bundleDownloading,
+                            modifier = Modifier.testTag("download_en_bn_bundle_button")
+                        ) {
+                            Text(if (bundleDownloading) "Downloading..." else "Install Both")
+                        }
+                    }
+                }
             }
 
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {

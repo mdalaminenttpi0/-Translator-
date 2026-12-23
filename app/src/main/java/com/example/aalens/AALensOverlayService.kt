@@ -935,6 +935,22 @@ class AALensOverlayService : Service() {
             }
         }
 
+        val speakAllBtn = TextView(this).apply {
+            text = "Speak"
+            setTextColor(Color.parseColor("#A78BFA"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(dpToPx(7), dpToPx(6), dpToPx(7), dpToPx(6))
+            setOnClickListener {
+                val combined = scanResult.blocks.joinToString(". ") { it.translatedText }
+                val firstOutBn = scanResult.blocks.firstOrNull()?.let { b ->
+                    b.translatedBijoyText != null || (targetLangCode == "bn" && b.detectedSourceLang != "bn")
+                } ?: (targetLangCode == "bn")
+                val speechCode = if (firstOutBn) "bn" else "en"
+                ttsManager.speak(combined, LanguageCatalog.byCode(speechCode).speechLocale)
+            }
+        }
+
         val spacer = View(this).apply {
             layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
         }
@@ -952,6 +968,7 @@ class AALensOverlayService : Service() {
         controlBar.addView(spacer)
         controlBar.addView(areaBtn)
         controlBar.addView(viewModeBtn)
+        controlBar.addView(speakAllBtn)
         controlBar.addView(copyAllBtn)
         controlBar.addView(rescanBtn)
         controlBar.addView(closeBtn)
@@ -1244,13 +1261,15 @@ class AALensOverlayService : Service() {
         val estLines = max(1f, (displayText.length / charsPerLine))
         val targetSp = ((boxHeightDp / estLines) * 0.56f).coerceIn(10.5f, 16.5f)
 
-        val defaultStrokeColor = if (block.isBijoyEncoded || useBijoyOnly) {
-            Color.parseColor("#22D3EE")
-        } else {
-            Color.parseColor("#818CF8")
+        val defaultBgColor = block.suggestedBgColor
+        val defaultTextColor = if (block.isLightBackdrop) Color.parseColor("#0F172A") else Color.WHITE
+        val defaultStrokeColor = when {
+            block.isBijoyEncoded || useBijoyOnly -> Color.parseColor("#06B6D4")
+            block.isLightBackdrop -> Color.parseColor("#64748B")
+            else -> Color.parseColor("#818CF8")
         }
         val bgDrawable = GradientDrawable().apply {
-            setColor(Color.argb(236, 13, 20, 42))
+            setColor(defaultBgColor)
             cornerRadius = dpToPx(8).toFloat()
             setStroke(dpToPx(1), defaultStrokeColor)
         }
@@ -1274,7 +1293,7 @@ class AALensOverlayService : Service() {
             val defaultFont: Typeface = Typeface.DEFAULT
             val mainTextView = TextView(context).apply {
                 text = displayText
-                setTextColor(Color.WHITE)
+                setTextColor(defaultTextColor)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, targetSp)
                 setLineSpacing(0f, 1.08f)
                 typeface = if (!useBijoyOnly && outIsBn && bengaliTypeface != null) bengaliTypeface else defaultFont
@@ -1325,11 +1344,11 @@ class AALensOverlayService : Service() {
                     MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                         mainHandler.removeCallbacks(peekOriginalRunnable)
                         if (isPeekingOriginal) {
-                            bgDrawable.setColor(Color.argb(236, 13, 20, 42))
+                            bgDrawable.setColor(defaultBgColor)
                             bgDrawable.setStroke(dpToPx(1), defaultStrokeColor)
                             originalBadge.visibility = View.GONE
                             mainTextView.text = displayText
-                            mainTextView.setTextColor(Color.WHITE)
+                            mainTextView.setTextColor(defaultTextColor)
                             mainTextView.setTextSize(TypedValue.COMPLEX_UNIT_SP, targetSp)
                             mainTextView.typeface = if (!useBijoyOnly && outIsBn && bengaliTypeface != null) bengaliTypeface else defaultFont
                             animate().scaleX(1f).scaleY(1f).setDuration(80L).start()

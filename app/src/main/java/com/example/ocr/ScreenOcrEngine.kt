@@ -3,6 +3,7 @@ package com.example.ocr
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Color
 import android.graphics.RectF
 import android.net.Uri
 import com.example.bijoy.BijoyConverter
@@ -39,7 +40,9 @@ data class ScreenTextBlock(
     val translatedBijoyText: String?,
     val isBijoyEncoded: Boolean,
     val detectedSourceLang: String,
-    val normalizedBounds: RectF
+    val normalizedBounds: RectF,
+    val suggestedBgColor: Int = Color.argb(238, 13, 20, 42),
+    val isLightBackdrop: Boolean = false
 )
 
 data class ScreenScanResult(
@@ -399,6 +402,8 @@ class ScreenOcrEngine(
                 }
             }
 
+            val (bgColor, isLightBg) = sampleRegionBackdrop(bitmap, candidate.normalizedBounds)
+
             when (outcome) {
                 is TranslationOutcome.Success -> {
                     blocks.add(
@@ -410,7 +415,9 @@ class ScreenOcrEngine(
                             translatedBijoyText = outcome.output.translatedBijoy,
                             isBijoyEncoded = outcome.output.detectedBijoyInput,
                             detectedSourceLang = effectiveSource,
-                            normalizedBounds = candidate.normalizedBounds
+                            normalizedBounds = candidate.normalizedBounds,
+                            suggestedBgColor = bgColor,
+                            isLightBackdrop = isLightBg
                         )
                     )
                 }
@@ -424,7 +431,9 @@ class ScreenOcrEngine(
                             translatedBijoyText = null,
                             isBijoyEncoded = isBijoy,
                             detectedSourceLang = effectiveSource,
-                            normalizedBounds = candidate.normalizedBounds
+                            normalizedBounds = candidate.normalizedBounds,
+                            suggestedBgColor = bgColor,
+                            isLightBackdrop = isLightBg
                         )
                     )
                 }
@@ -613,6 +622,46 @@ class ScreenOcrEngine(
         return context.contentResolver.openInputStream(uri)?.use { stream ->
             BitmapFactory.decodeStream(stream, null, decodeOpts)
         }
+    }
+
+    private fun sampleRegionBackdrop(bitmap: Bitmap?, rect: RectF): Pair<Int, Boolean> {
+        if (bitmap == null || bitmap.isRecycled) {
+            return Color.argb(238, 13, 20, 42) to false
+        }
+        val w = bitmap.width
+        val h = bitmap.height
+        val xStart = (rect.left * w).toInt().coerceIn(0, (w - 1).coerceAtLeast(0))
+        val xEnd = (rect.right * w).toInt().coerceIn(xStart, (w - 1).coerceAtLeast(0))
+        val yStart = (rect.top * h).toInt().coerceIn(0, (h - 1).coerceAtLeast(0))
+        val yEnd = (rect.bottom * h).toInt().coerceIn(yStart, (h - 1).coerceAtLeast(0))
+
+        val stepX = max(1, (xEnd - xStart) / 4)
+        val stepY = max(1, (yEnd - yStart) / 4)
+        val samples = mutableListOf<Triple<Int, Int, Int>>()
+        var y = yStart
+        while (y <= yEnd) {
+            var x = xStart
+            while (x <= xEnd) {
+                val px = bitmap.getPixel(x, y)
+                samples.add(Triple((px ushr 16) and 0xFF, (px ushr 8) and 0xFF, px and 0xFF))
+                x += stepX
+            }
+            y += stepY
+        }
+        if (samples.isEmpty()) return Color.argb(238, 13, 20, 42) to false
+
+        // Pick median luminance sample as representative box background (avoids thin dark/light ink strokes)
+        val sortedByLuma = samples.sortedBy { (r, g, b) -> (r * 77 + g * 150 + b * 29) ushr 8 }
+        val midIdx = (sortedByLuma.size * 0.55f).toInt().coerceIn(0, sortedByLuma.lastIndex)
+        val (mr, mg, mb) = sortedByLuma[midIdx]
+        val luma = (mr * 77 + mg * 150 + mb * 29) ushr 8
+        val isLight = luma >= 140
+        val cardColor = if (isLight) {
+            Color.argb(244, mr.coerceIn(228, 252), mg.coerceIn(232, 254), mb.coerceIn(236, 255))
+        } else {
+            Color.argb(240, mr.coerceIn(10, 36), mg.coerceIn(14, 44), mb.coerceIn(26, 62))
+        }
+        return cardColor to isLight
     }
 
     fun release() {

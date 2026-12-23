@@ -15,12 +15,14 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.aalens.AALensApp
 import com.example.aalens.AALensDestination
 import com.example.aalens.AALensIntroScreen
@@ -40,7 +42,14 @@ class MainActivity : ComponentActivity() {
         val skipIntroForShareIntent = intent?.action == Intent.ACTION_SEND
 
         setContent {
-            AALensTheme {
+            val preferences by viewModel.preferences.collectAsStateWithLifecycle()
+            val useDarkTheme = when (preferences.themeMode) {
+                "DARK" -> true
+                "LIGHT" -> false
+                else -> isSystemInDarkTheme()
+            }
+
+            AALensTheme(darkTheme = useDarkTheme) {
                 var showIntro by rememberSaveable { mutableStateOf(!skipIntroForShareIntent) }
 
                 LaunchedEffect(Unit) {

@@ -47,6 +47,7 @@ import androidx.compose.material.icons.rounded.DocumentScanner
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarBorder
 import androidx.compose.material.icons.rounded.Stop
@@ -56,6 +57,7 @@ import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -126,6 +128,9 @@ fun TranslatorScreen(
     onSelectTargetLanguage: (String) -> Unit,
     onClearText: () -> Unit,
     onToggleFavorite: () -> Unit,
+    onToggleHistoryFavorite: (TranslationHistoryEntity) -> Unit,
+    onClearNonFavoriteHistory: () -> Unit,
+    onSpeakCustomText: (String, String) -> Unit,
     onHistoryItemClick: (TranslationHistoryEntity) -> Unit,
     onDeleteHistoryItem: (Long) -> Unit,
     onNavigateToScreenScan: () -> Unit,
@@ -134,6 +139,8 @@ fun TranslatorScreen(
 ) {
     val context = LocalContext.current
     var pickingSourceLang by remember { mutableStateOf<Boolean?>(null) }
+    var historyQuery by remember { mutableStateOf("") }
+    var showOnlyFavorites by remember { mutableStateOf(false) }
 
     val fallbackSpeechLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
@@ -752,83 +759,202 @@ fun TranslatorScreen(
                 }
             }
 
-            // Offline History & Saved Phrasebook
+            // Offline History & Saved Phrasebook with Search & Favorites Filter
             if (historyList.isNotEmpty()) {
+                val favoritesCount = remember(historyList) { historyList.count { it.isFavorite } }
+                val filteredHistory = remember(historyList, historyQuery, showOnlyFavorites) {
+                    historyList.filter { entry ->
+                        val matchesFav = !showOnlyFavorites || entry.isFavorite
+                        val q = historyQuery.trim()
+                        val matchesQuery = q.isEmpty() ||
+                            entry.normalizedSourceText.contains(q, ignoreCase = true) ||
+                            entry.translatedText.contains(q, ignoreCase = true)
+                        matchesFav && matchesQuery
+                    }
+                }
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.History,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(20.dp)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.History,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Text(
+                            text = "History & Phrasebook (${historyList.size})",
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                    }
+                    if (historyList.size > favoritesCount) {
+                        TextButton(
+                            onClick = onClearNonFavoriteHistory,
+                            modifier = Modifier.testTag("clear_history_button")
+                        ) {
+                            Text("Clear Non-Saved")
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    FilterChip(
+                        selected = !showOnlyFavorites,
+                        onClick = { showOnlyFavorites = false },
+                        label = { Text("All (${historyList.size})") },
+                        modifier = Modifier.testTag("history_filter_all")
                     )
-                    Text(
-                        text = "Offline History (${historyList.size})",
-                        style = MaterialTheme.typography.titleMedium
+                    FilterChip(
+                        selected = showOnlyFavorites,
+                        onClick = { showOnlyFavorites = true },
+                        label = { Text("★ Saved ($favoritesCount)") },
+                        modifier = Modifier.testTag("history_filter_saved")
                     )
                 }
 
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    historyList.take(10).forEach { entry ->
-                        Tactile3DCard(
-                            bevelDepth = 3.dp,
-                            contentPadding = PaddingValues(12.dp),
-                            modifier = Modifier.clickable { onHistoryItemClick(entry) }
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                OutlinedTextField(
+                    value = historyQuery,
+                    onValueChange = { historyQuery = it },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("history_search_input"),
+                    singleLine = true,
+                    leadingIcon = {
+                        Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(18.dp))
+                    },
+                    trailingIcon = {
+                        if (historyQuery.isNotEmpty()) {
+                            IconButton(onClick = { historyQuery = "" }) {
+                                Icon(Icons.Rounded.Clear, contentDescription = "Clear search", modifier = Modifier.size(18.dp))
+                            }
+                        }
+                    },
+                    placeholder = { Text("Search saved or past translations...") },
+                    shape = RoundedCornerShape(16.dp)
+                )
+
+                if (filteredHistory.isEmpty()) {
+                    Text(
+                        text = if (showOnlyFavorites) "No starred phrases match your filter." else "No matching translations found.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        filteredHistory.take(15).forEach { entry ->
+                            val useEntryBijoy = preferences.bijoyOnlyOutput &&
+                                entry.targetLangCode == "bn" &&
+                                !entry.bijoyOutputText.isNullOrBlank()
+                            val entryDisplayText = if (useEntryBijoy) entry.bijoyOutputText!! else entry.translatedText
+
+                            Tactile3DCard(
+                                bevelDepth = 3.dp,
+                                contentPadding = PaddingValues(12.dp),
+                                modifier = Modifier.clickable { onHistoryItemClick(entry) }
                             ) {
-                                Column(modifier = Modifier.weight(1f)) {
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                     Row(
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                        verticalAlignment = Alignment.CenterVertically
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
                                     ) {
-                                        Text(
-                                            text = "${entry.sourceLangCode.uppercase()} -> ${entry.targetLangCode.uppercase()}",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.primary
-                                        )
-                                        if (entry.wasBijoyInput) {
+                                        Row(
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
                                             Text(
-                                                text = "• BIJOY",
+                                                text = "${entry.sourceLangCode.uppercase()} -> ${entry.targetLangCode.uppercase()}",
                                                 style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.secondary
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                            if (entry.wasBijoyInput) {
+                                                Text(
+                                                    text = "• BIJOY",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.secondary
+                                                )
+                                            }
+                                            Text(
+                                                text = "• ${entry.inputMode}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
                                             )
                                         }
-                                        Text(
-                                            text = "• ${entry.inputMode}",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
+
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            IconButton(onClick = { onToggleHistoryFavorite(entry) }) {
+                                                Icon(
+                                                    imageVector = if (entry.isFavorite) Icons.Rounded.Star else Icons.Rounded.StarBorder,
+                                                    contentDescription = stringResource(R.string.cd_save_favorite),
+                                                    tint = if (entry.isFavorite) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    modifier = Modifier.size(19.dp)
+                                                )
+                                            }
+                                            IconButton(onClick = {
+                                                onSpeakCustomText(entry.translatedText, entry.targetLangCode)
+                                            }) {
+                                                Icon(
+                                                    imageVector = Icons.AutoMirrored.Rounded.VolumeUp,
+                                                    contentDescription = stringResource(R.string.cd_speak_target),
+                                                    modifier = Modifier.size(19.dp)
+                                                )
+                                            }
+                                            IconButton(onClick = {
+                                                copyToClipboard(
+                                                    context,
+                                                    if (useEntryBijoy) "Bijoy Translation" else "Exact Translation",
+                                                    entryDisplayText
+                                                )
+                                            }) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.ContentCopy,
+                                                    contentDescription = if (useEntryBijoy) {
+                                                        stringResource(R.string.cd_copy_bijoy)
+                                                    } else {
+                                                        stringResource(R.string.cd_copy_unicode)
+                                                    },
+                                                    modifier = Modifier.size(19.dp)
+                                                )
+                                            }
+                                            IconButton(onClick = { onDeleteHistoryItem(entry.id) }) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.DeleteOutline,
+                                                    contentDescription = "Delete history entry",
+                                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    modifier = Modifier.size(19.dp)
+                                                )
+                                            }
+                                        }
                                     }
-                                    Spacer(modifier = Modifier.height(4.dp))
+
                                     Text(
                                         text = entry.normalizedSourceText,
                                         style = MaterialTheme.typography.bodyMedium,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Text(
-                                        text = entry.translatedText,
-                                        style = MaterialTheme.typography.bodyLarge.copy(
-                                            fontFamily = if (entry.targetLangCode == "bn") HindSiliguriFontFamily else MaterialTheme.typography.bodyLarge.fontFamily
-                                        ),
-                                        color = MaterialTheme.colorScheme.primary,
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis
                                     )
-                                }
-
-                                IconButton(onClick = { onDeleteHistoryItem(entry.id) }) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.DeleteOutline,
-                                        contentDescription = "Delete history entry",
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                    Text(
+                                        text = entryDisplayText,
+                                        style = MaterialTheme.typography.bodyLarge.copy(
+                                            fontFamily = if (!useEntryBijoy && entry.targetLangCode == "bn") {
+                                                HindSiliguriFontFamily
+                                            } else {
+                                                MaterialTheme.typography.bodyLarge.fontFamily
+                                            }
+                                        ),
+                                        color = MaterialTheme.colorScheme.primary,
+                                        maxLines = 3,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                             }

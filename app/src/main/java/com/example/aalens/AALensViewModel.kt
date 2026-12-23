@@ -19,6 +19,8 @@ import com.example.translation.TranslationOutcome
 import com.example.voice.TtsManager
 import com.example.voice.VoiceInputManager
 import com.example.voice.VoiceState
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -91,6 +93,8 @@ class AALensViewModel(application: Application) : AndroidViewModel(application) 
     private val _bijoyLabState = MutableStateFlow(BijoyLabUiState())
     val bijoyLabState: StateFlow<BijoyLabUiState> = _bijoyLabState.asStateFlow()
 
+    private var instantTranslateJob: Job? = null
+
     val isCurrentPairOfflineReady: StateFlow<Boolean> = combine(
         preferences,
         downloadedModels
@@ -140,12 +144,24 @@ class AALensViewModel(application: Application) : AndroidViewModel(application) 
                 sourceText = text,
                 detectedBijoyInput = isBijoy,
                 decodedBijoyPreview = decoded,
+                translatedUnicode = if (text.isBlank()) "" else it.translatedUnicode,
+                translatedBijoy = if (text.isBlank()) null else it.translatedBijoy,
                 errorMessage = null
             )
         }
+        instantTranslateJob?.cancel()
+        if (preferences.value.instantTranslateEnabled && text.trim().length >= 2) {
+            instantTranslateJob = viewModelScope.launch {
+                delay(480L)
+                translateCurrentText(inputMode = "TEXT", saveToHistory = false)
+            }
+        }
     }
 
-    fun translateCurrentText(inputMode: String = _translatorState.value.lastInputMode) {
+    fun translateCurrentText(
+        inputMode: String = _translatorState.value.lastInputMode,
+        saveToHistory: Boolean = true
+    ) {
         val raw = _translatorState.value.sourceText
         if (raw.isBlank()) {
             _translatorState.update { it.copy(errorMessage = "Enter text, speak, or scan a screen first.") }
@@ -184,18 +200,22 @@ class AALensViewModel(application: Application) : AndroidViewModel(application) 
             ) {
                 is TranslationOutcome.Success -> {
                     val out = outcome.output
-                    val entryId = translationRepo.saveTranslation(
-                        TranslationHistoryEntity(
-                            sourceText = raw.trim(),
-                            normalizedSourceText = out.normalizedSourceText,
-                            translatedText = out.translatedUnicode,
-                            bijoyOutputText = out.translatedBijoy,
-                            sourceLangCode = effectiveSource,
-                            targetLangCode = effectiveTarget,
-                            wasBijoyInput = out.detectedBijoyInput,
-                            inputMode = inputMode
+                    val entryId = if (saveToHistory) {
+                        translationRepo.saveTranslation(
+                            TranslationHistoryEntity(
+                                sourceText = raw.trim(),
+                                normalizedSourceText = out.normalizedSourceText,
+                                translatedText = out.translatedUnicode,
+                                bijoyOutputText = out.translatedBijoy,
+                                sourceLangCode = effectiveSource,
+                                targetLangCode = effectiveTarget,
+                                wasBijoyInput = out.detectedBijoyInput,
+                                inputMode = inputMode
+                            )
                         )
-                    )
+                    } else {
+                        _translatorState.value.lastSavedEntryId
+                    }
                     _translatorState.update {
                         it.copy(
                             isTranslating = false,
@@ -204,7 +224,7 @@ class AALensViewModel(application: Application) : AndroidViewModel(application) 
                             translatedUnicode = out.translatedUnicode,
                             translatedBijoy = out.translatedBijoy,
                             lastSavedEntryId = entryId,
-                            lastSavedIsFavorite = false,
+                            lastSavedIsFavorite = if (saveToHistory) false else it.lastSavedIsFavorite,
                             needsModelDownload = false,
                             errorMessage = null
                         )
@@ -325,11 +345,47 @@ class AALensViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun toggleCurrentFavorite() {
-        val id = _translatorState.value.lastSavedEntryId ?: return
-        val currentFav = _translatorState.value.lastSavedIsFavorite
+        val currentState = _translatorState.value
+        val existingId = currentState.lastSavedEntryId
+        if (existingId != null) {
+            val currentFav = currentState.lastSavedIsFavorite
+            viewModelScope.launch {
+                translationRepo.toggleFavorite(existingId, currentFav)
+                _translatorState.update { it.copy(lastSavedIsFavorite = !currentFav) }
+            }
+        } else if (currentState.translatedUnicode.isNotBlank()) {
+            val prefs = preferences.value
+            viewModelScope.launch {
+                val id = translationRepo.saveTranslation(
+                    TranslationHistoryEntity(
+                        sourceText = currentState.sourceText.trim(),
+                        normalizedSourceText = currentState.decodedBijoyPreview ?: currentState.sourceText.trim(),
+                        translatedText = currentState.translatedUnicode,
+                        bijoyOutputText = currentState.translatedBijoy,
+                        sourceLangCode = prefs.sourceLangCode,
+                        targetLangCode = prefs.targetLangCode,
+                        wasBijoyInput = currentState.detectedBijoyInput,
+                        inputMode = currentState.lastInputMode,
+                        isFavorite = true
+                    )
+                )
+                _translatorState.update { it.copy(lastSavedEntryId = id, lastSavedIsFavorite = true) }
+            }
+        }
+    }
+
+    fun toggleHistoryFavorite(entry: TranslationHistoryEntity) {
         viewModelScope.launch {
-            translationRepo.toggleFavorite(id, currentFav)
-            _translatorState.update { it.copy(lastSavedIsFavorite = !currentFav) }
+            translationRepo.toggleFavorite(entry.id, entry.isFavorite)
+            if (_translatorState.value.lastSavedEntryId == entry.id) {
+                _translatorState.update { it.copy(lastSavedIsFavorite = !entry.isFavorite) }
+            }
+        }
+    }
+
+    fun clearNonFavoriteHistory() {
+        viewModelScope.launch {
+            translationRepo.clearHistory()
         }
     }
 
@@ -451,6 +507,13 @@ class AALensViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun downloadRecommendedEnBnBundle() {
+        viewModelScope.launch {
+            translatorManager.downloadModel("en")
+            translatorManager.downloadModel("bn")
+        }
+    }
+
     fun setAutoDecodeBijoy(enabled: Boolean) {
         viewModelScope.launch { prefsRepo.setAutoDecodeBijoy(enabled) }
     }
@@ -461,6 +524,14 @@ class AALensViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setBijoyOnlyOutput(enabled: Boolean) {
         viewModelScope.launch { prefsRepo.setBijoyOnlyOutput(enabled) }
+    }
+
+    fun setInstantTranslateEnabled(enabled: Boolean) {
+        viewModelScope.launch { prefsRepo.setInstantTranslateEnabled(enabled) }
+    }
+
+    fun setThemeMode(mode: String) {
+        viewModelScope.launch { prefsRepo.setThemeMode(mode) }
     }
 
     override fun onCleared() {

@@ -18,7 +18,9 @@ data class AALensPreferences(
     val targetLangCode: String = TranslateLanguage.BENGALI,
     val autoDecodeBijoy: Boolean = true,
     val offlineOnlyMode: Boolean = false,
-    val bijoyOnlyOutput: Boolean = false
+    val bijoyOnlyOutput: Boolean = false,
+    val instantTranslateEnabled: Boolean = true,
+    val themeMode: String = "SYSTEM"
 )
 
 class AALensPreferencesRepository(private val context: Context) {
@@ -29,6 +31,8 @@ class AALensPreferencesRepository(private val context: Context) {
         val AUTO_BIJOY = booleanPreferencesKey("auto_bijoy")
         val OFFLINE_ONLY = booleanPreferencesKey("offline_only")
         val BIJOY_ONLY_OUTPUT = booleanPreferencesKey("bijoy_only_output")
+        val INSTANT_TRANSLATE = booleanPreferencesKey("instant_translate")
+        val THEME_MODE = stringPreferencesKey("theme_mode")
     }
 
     val preferencesFlow: Flow<AALensPreferences> = context.aaLensDataStore.data.map { prefs ->
@@ -37,7 +41,9 @@ class AALensPreferencesRepository(private val context: Context) {
             targetLangCode = prefs[Keys.TARGET_LANG] ?: TranslateLanguage.BENGALI,
             autoDecodeBijoy = prefs[Keys.AUTO_BIJOY] ?: true,
             offlineOnlyMode = prefs[Keys.OFFLINE_ONLY] ?: false,
-            bijoyOnlyOutput = prefs[Keys.BIJOY_ONLY_OUTPUT] ?: false
+            bijoyOnlyOutput = prefs[Keys.BIJOY_ONLY_OUTPUT] ?: false,
+            instantTranslateEnabled = prefs[Keys.INSTANT_TRANSLATE] ?: true,
+            themeMode = prefs[Keys.THEME_MODE] ?: "SYSTEM"
         )
     }
 
@@ -58,5 +64,13 @@ class AALensPreferencesRepository(private val context: Context) {
 
     suspend fun setBijoyOnlyOutput(enabled: Boolean) {
         context.aaLensDataStore.edit { it[Keys.BIJOY_ONLY_OUTPUT] = enabled }
+    }
+
+    suspend fun setInstantTranslateEnabled(enabled: Boolean) {
+        context.aaLensDataStore.edit { it[Keys.INSTANT_TRANSLATE] = enabled }
+    }
+
+    suspend fun setThemeMode(mode: String) {
+        context.aaLensDataStore.edit { it[Keys.THEME_MODE] = mode }
     }
 }
