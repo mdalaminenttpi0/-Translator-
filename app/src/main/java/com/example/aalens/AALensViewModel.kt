@@ -114,6 +114,10 @@ class AALensViewModel(application: Application) : AndroidViewModel(application) 
     init {
         viewModelScope.launch {
             translatorManager.refreshDownloadedModels()
+            if (checkCurrentNetwork() && !preferences.value.offlineOnlyMode) {
+                runCatching { translatorManager.acquireTranslator("en", "bn", offlineOnly = false) }
+                runCatching { translatorManager.acquireTranslator("bn", "en", offlineOnly = false) }
+            }
         }
         runCatching {
             connectivityManager.registerDefaultNetworkCallback(networkCallback)
@@ -148,13 +152,32 @@ class AALensViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
         val prefs = preferences.value
+        val isBanglaInput = BijoyConverter.containsBengaliUnicode(raw) ||
+            (prefs.autoDecodeBijoy && BijoyConverter.isLikelyBijoyAnsi(raw))
+
+        val effectiveSource: String
+        val effectiveTarget: String
+        if (isBanglaInput && prefs.sourceLangCode != "bn") {
+            effectiveSource = "bn"
+            effectiveTarget = if (prefs.targetLangCode == "bn") "en" else prefs.targetLangCode
+        } else if (!isBanglaInput && prefs.sourceLangCode == "bn" && raw.any { it in 'A'..'Z' || it in 'a'..'z' }) {
+            effectiveSource = "en"
+            effectiveTarget = if (prefs.targetLangCode == "en") "bn" else prefs.targetLangCode
+        } else {
+            effectiveSource = prefs.sourceLangCode
+            effectiveTarget = prefs.targetLangCode
+        }
+
         viewModelScope.launch {
+            if (effectiveSource != prefs.sourceLangCode || effectiveTarget != prefs.targetLangCode) {
+                prefsRepo.updateLanguages(effectiveSource, effectiveTarget)
+            }
             _translatorState.update { it.copy(isTranslating = true, errorMessage = null, lastInputMode = inputMode) }
             when (
                 val outcome = translatorManager.translate(
                     rawInput = raw,
-                    sourceCode = prefs.sourceLangCode,
-                    targetCode = prefs.targetLangCode,
+                    sourceCode = effectiveSource,
+                    targetCode = effectiveTarget,
                     autoDecodeBijoy = prefs.autoDecodeBijoy,
                     offlineOnly = prefs.offlineOnlyMode
                 )
@@ -167,8 +190,8 @@ class AALensViewModel(application: Application) : AndroidViewModel(application) 
                             normalizedSourceText = out.normalizedSourceText,
                             translatedText = out.translatedUnicode,
                             bijoyOutputText = out.translatedBijoy,
-                            sourceLangCode = prefs.sourceLangCode,
-                            targetLangCode = prefs.targetLangCode,
+                            sourceLangCode = effectiveSource,
+                            targetLangCode = effectiveTarget,
                             wasBijoyInput = out.detectedBijoyInput,
                             inputMode = inputMode
                         )
@@ -443,6 +466,7 @@ class AALensViewModel(application: Application) : AndroidViewModel(application) 
     override fun onCleared() {
         super.onCleared()
         runCatching { connectivityManager.unregisterNetworkCallback(networkCallback) }
+        screenOcrEngine.release()
         translatorManager.release()
         voiceManager.release()
         ttsManager.release()

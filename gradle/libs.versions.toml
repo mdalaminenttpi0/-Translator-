@@ -44,6 +44,7 @@ mlkitTranslate = "17.0.3"
 mlkitTextRecognition = "16.0.1"
 mlkitLanguageId = "17.0.6"
 kotlinxSerializationJson = "1.8.0"
+tesseract4android = "4.8.0"
 
 
 [libraries]
@@ -104,6 +105,7 @@ mlkit-translate = { group = "com.google.mlkit", name = "translate", version.ref 
 mlkit-text-recognition = { group = "com.google.mlkit", name = "text-recognition", version.ref = "mlkitTextRecognition" }
 mlkit-text-recognition-devanagari = { group = "com.google.mlkit", name = "text-recognition-devanagari", version.ref = "mlkitTextRecognition" }
 mlkit-language-id = { group = "com.google.mlkit", name = "language-id", version.ref = "mlkitLanguageId" }
+tesseract4android = { group = "com.github.adaptech-cz.Tesseract4Android", name = "tesseract4android", version.ref = "tesseract4android" }
 
 
 [plugins]

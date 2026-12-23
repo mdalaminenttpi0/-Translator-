@@ -13,8 +13,13 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
@@ -38,6 +43,7 @@ import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
@@ -45,6 +51,7 @@ import androidx.core.content.res.ResourcesCompat
 import com.example.MainActivity
 import com.example.R
 import com.example.ocr.ScreenOcrEngine
+import com.example.ocr.ScreenScanMode
 import com.example.ocr.ScreenScanResult
 import com.example.ocr.ScreenTextBlock
 import com.example.translation.LanguageCatalog
@@ -61,6 +68,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
 
 object AALensLiveState {
     private val _isLiveActive = MutableStateFlow(false)
@@ -112,6 +121,10 @@ class AALensOverlayService : Service() {
     private var floatingOrbView: View? = null
     private var scanningBannerView: View? = null
     private var overlayResultsView: View? = null
+    private var areaSelectorView: View? = null
+    private var currentScanMode: ScreenScanMode = ScreenScanMode.AUTO
+    private var useReaderListMode: Boolean = false
+    private var lastCropRect: RectF? = null
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
@@ -217,7 +230,19 @@ class AALensOverlayService : Service() {
                 if (Settings.canDrawOverlays(this)) {
                     showFloatingOrb()
                 }
-                Toast.makeText(this, "AA Lens ON! Tap the floating lens orb or notification 'Scan Screen'.", Toast.LENGTH_SHORT).show()
+                // Warm EN <-> BN offline models in background so Bangla -> English is instant
+                serviceScope.launch(Dispatchers.IO) {
+                    val prefs = prefsRepo.preferencesFlow.first()
+                    if (!prefs.offlineOnlyMode) {
+                        runCatching { translatorManager.acquireTranslator("bn", "en", offlineOnly = false) }
+                        runCatching { translatorManager.acquireTranslator("en", "bn", offlineOnly = false) }
+                    }
+                }
+                Toast.makeText(
+                    this,
+                    "AA Lens ON! Tap orb to scan • Long-press orb for Area Crop.",
+                    Toast.LENGTH_SHORT
+                ).show()
             } else {
                 turnOffLiveOverlay(postStandby = true)
             }
@@ -348,6 +373,7 @@ class AALensOverlayService : Service() {
         pendingCaptureCallback = null
 
         hideScanningBanner()
+        removeAreaSelector()
         removeResultsOverlay()
         removeFloatingOrb()
         releaseCaptureResources()
@@ -390,15 +416,15 @@ class AALensOverlayService : Service() {
                 intArrayOf(Color.parseColor("#22D3EE"), Color.parseColor("#4F46E5"))
             ).apply {
                 shape = GradientDrawable.OVAL
-                setStroke(dpToPx(2), Color.argb(210, 255, 255, 255))
+                setStroke(dpToPx(2), Color.argb(225, 255, 255, 255))
             }
             background = bg
             elevation = dpToPx(12).toFloat()
 
             val icon = ImageView(context).apply {
-                setImageResource(android.R.drawable.ic_menu_search)
+                setImageResource(R.drawable.ic_aa_lens_tile)
                 setColorFilter(Color.WHITE)
-                val pad = dpToPx(14)
+                val pad = dpToPx(13)
                 setPadding(pad, pad, pad, pad)
             }
             addView(icon, FrameLayout.LayoutParams(orbSizePx, orbSizePx))
@@ -422,6 +448,13 @@ class AALensOverlayService : Service() {
         var initialTouchX = 0f
         var initialTouchY = 0f
         var isClick = true
+        var longPressTriggered = false
+        val longPressRunnable = Runnable {
+            if (isClick) {
+                longPressTriggered = true
+                showAreaSelectorOverlay()
+            }
+        }
 
         container.setOnTouchListener { _, event ->
             when (event.action) {
@@ -431,29 +464,38 @@ class AALensOverlayService : Service() {
                     initialTouchX = event.rawX
                     initialTouchY = event.rawY
                     isClick = true
+                    longPressTriggered = false
+                    mainHandler.postDelayed(longPressRunnable, 480L)
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = (event.rawX - initialTouchX).toInt()
                     val dy = (event.rawY - initialTouchY).toInt()
-                    if (abs(dx) > 10 || abs(dy) > 10) {
+                    if (abs(dx) > 12 || abs(dy) > 12) {
                         isClick = false
+                        mainHandler.removeCallbacks(longPressRunnable)
                     }
-                    params.x = initialX + dx
-                    params.y = initialY + dy
-                    runCatching { windowManager.updateViewLayout(container, params) }
+                    if (!longPressTriggered) {
+                        params.x = initialX + dx
+                        params.y = initialY + dy
+                        runCatching { windowManager.updateViewLayout(container, params) }
+                    }
                     true
                 }
-                MotionEvent.ACTION_UP -> {
-                    if (isClick) {
-                        captureAndTranslateCurrentScreen()
-                    } else {
-                        params.x = if (params.x + orbSizePx / 2 < screenW / 2) {
-                            dpToPx(12)
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    mainHandler.removeCallbacks(longPressRunnable)
+                    if (!longPressTriggered) {
+                        if (isClick && event.action == MotionEvent.ACTION_UP) {
+                            lastCropRect = null
+                            captureAndTranslateCurrentScreen(null)
                         } else {
-                            screenW - orbSizePx - dpToPx(12)
+                            params.x = if (params.x + orbSizePx / 2 < screenW / 2) {
+                                dpToPx(12)
+                            } else {
+                                screenW - orbSizePx - dpToPx(12)
+                            }
+                            runCatching { windowManager.updateViewLayout(container, params) }
                         }
-                        runCatching { windowManager.updateViewLayout(container, params) }
                     }
                     true
                 }
@@ -515,7 +557,174 @@ class AALensOverlayService : Service() {
         overlayResultsView = null
     }
 
-    private fun captureAndTranslateCurrentScreen() {
+    private fun removeAreaSelector() {
+        areaSelectorView?.let { view ->
+            runCatching { windowManager.removeView(view) }
+        }
+        areaSelectorView = null
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun showAreaSelectorOverlay() {
+        if (!Settings.canDrawOverlays(this)) return
+        removeResultsOverlay()
+        removeAreaSelector()
+
+        val (screenW, screenH) = getScreenBounds()
+        val selectedRectPx = RectF(
+            screenW * 0.1f,
+            screenH * 0.28f,
+            screenW * 0.9f,
+            screenH * 0.56f
+        )
+
+        val scrimPaint = Paint().apply { color = Color.argb(145, 6, 10, 26) }
+        val clearPaint = Paint().apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR) }
+        val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#22D3EE")
+            style = Paint.Style.STROKE
+            strokeWidth = dpToPx(3).toFloat()
+        }
+
+        val root = FrameLayout(this)
+        val drawCanvas = object : View(this) {
+            override fun onDraw(canvas: Canvas) {
+                super.onDraw(canvas)
+                canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), scrimPaint)
+                canvas.drawRoundRect(selectedRectPx, dpToPx(14).toFloat(), dpToPx(14).toFloat(), clearPaint)
+                canvas.drawRoundRect(selectedRectPx, dpToPx(14).toFloat(), dpToPx(14).toFloat(), strokePaint)
+            }
+        }.apply {
+            setLayerType(View.LAYER_TYPE_SOFTWARE, null)
+            var startX = 0f
+            var startY = 0f
+            setOnTouchListener { _, ev ->
+                when (ev.action) {
+                    MotionEvent.ACTION_DOWN -> {
+                        startX = ev.x
+                        startY = ev.y
+                        selectedRectPx.set(startX, startY, startX + dpToPx(24), startY + dpToPx(24))
+                        invalidate()
+                        true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        selectedRectPx.set(
+                            min(startX, ev.x).coerceIn(0f, width.toFloat()),
+                            min(startY, ev.y).coerceIn(0f, height.toFloat()),
+                            max(startX, ev.x).coerceIn(0f, width.toFloat()),
+                            max(startY, ev.y).coerceIn(0f, height.toFloat())
+                        )
+                        invalidate()
+                        true
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        if (selectedRectPx.width() < dpToPx(40) || selectedRectPx.height() < dpToPx(30)) {
+                            val halfW = dpToPx(130).toFloat()
+                            val halfH = dpToPx(55).toFloat()
+                            selectedRectPx.set(
+                                (ev.x - halfW).coerceIn(0f, width.toFloat()),
+                                (ev.y - halfH).coerceIn(0f, height.toFloat()),
+                                (ev.x + halfW).coerceIn(0f, width.toFloat()),
+                                (ev.y + halfH).coerceIn(0f, height.toFloat())
+                            )
+                            invalidate()
+                        }
+                        true
+                    }
+                    else -> false
+                }
+            }
+        }
+        root.addView(drawCanvas, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+
+        val hintBanner = TextView(this).apply {
+            text = "Drag box over any Bangla or English text"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(dpToPx(16), dpToPx(10), dpToPx(16), dpToPx(10))
+            background = GradientDrawable().apply {
+                setColor(Color.argb(235, 15, 23, 42))
+                cornerRadius = dpToPx(24).toFloat()
+                setStroke(dpToPx(1), Color.parseColor("#22D3EE"))
+            }
+        }
+        root.addView(
+            hintBanner,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT).apply {
+                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                topMargin = dpToPx(44)
+            }
+        )
+
+        val actionBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(dpToPx(14), dpToPx(10), dpToPx(14), dpToPx(10))
+            background = GradientDrawable().apply {
+                setColor(Color.argb(242, 15, 23, 42))
+                cornerRadius = dpToPx(28).toFloat()
+                setStroke(dpToPx(1), Color.parseColor("#38BDF8"))
+            }
+            elevation = dpToPx(12).toFloat()
+        }
+
+        val translateAreaBtn = TextView(this).apply {
+            text = "Translate Area"
+            setTextColor(Color.parseColor("#34D399"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(dpToPx(16), dpToPx(8), dpToPx(16), dpToPx(8))
+            setOnClickListener {
+                val norm = RectF(
+                    (selectedRectPx.left / screenW).coerceIn(0f, 1f),
+                    (selectedRectPx.top / screenH).coerceIn(0f, 1f),
+                    (selectedRectPx.right / screenW).coerceIn(0f, 1f),
+                    (selectedRectPx.bottom / screenH).coerceIn(0f, 1f)
+                )
+                removeAreaSelector()
+                lastCropRect = norm
+                captureAndTranslateCurrentScreen(norm)
+            }
+        }
+
+        val cancelBtn = TextView(this).apply {
+            text = "Cancel"
+            setTextColor(Color.parseColor("#FB7185"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(dpToPx(16), dpToPx(8), dpToPx(16), dpToPx(8))
+            setOnClickListener { removeAreaSelector() }
+        }
+
+        actionBar.addView(translateAreaBtn)
+        actionBar.addView(cancelBtn)
+
+        root.addView(
+            actionBar,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT).apply {
+                gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                bottomMargin = dpToPx(44)
+            }
+        )
+
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            overlayWindowType(),
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+
+        areaSelectorView = root
+        runCatching { windowManager.addView(root, params) }
+    }
+
+    private fun captureAndTranslateCurrentScreen(cropNormalizedRect: RectF? = lastCropRect) {
         val projection = mediaProjection
         if (projection == null) {
             val authIntent = Intent(this, ScreenCaptureAuthActivity::class.java).apply {
@@ -532,6 +741,7 @@ class AALensOverlayService : Service() {
         }
 
         AALensLiveState.setScanning(true)
+        removeAreaSelector()
         removeResultsOverlay()
         floatingOrbView?.visibility = View.GONE
 
@@ -553,7 +763,9 @@ class AALensOverlayService : Service() {
                         targetCode = prefs.targetLangCode,
                         autoDecodeBijoy = prefs.autoDecodeBijoy,
                         offlineOnly = prefs.offlineOnlyMode,
-                        autoDetectSourceLanguage = true
+                        autoDetectSourceLanguage = true,
+                        scanMode = currentScanMode,
+                        cropNormalizedRect = cropNormalizedRect
                     )
                 } finally {
                     if (!bitmap.isRecycled) bitmap.recycle()
@@ -565,7 +777,7 @@ class AALensOverlayService : Service() {
                     if (scanResult.blocks.isEmpty()) {
                         Toast.makeText(
                             this@AALensOverlayService,
-                            "No words or sentences detected on this screen.",
+                            "No readable Bangla or English text detected here.",
                             Toast.LENGTH_SHORT
                         ).show()
                     } else {
@@ -629,38 +841,69 @@ class AALensOverlayService : Service() {
         }.getOrNull()
 
         val root = FrameLayout(this).apply {
-            setBackgroundColor(Color.argb(95, 6, 10, 26))
+            setBackgroundColor(Color.argb(105, 6, 10, 26))
             setOnClickListener { removeResultsOverlay() }
         }
 
         val controlBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            val padH = dpToPx(14)
-            val padV = dpToPx(10)
+            val padH = dpToPx(10)
+            val padV = dpToPx(8)
             setPadding(padH, padV, padH, padV)
             background = GradientDrawable().apply {
-                setColor(Color.argb(242, 15, 23, 42))
+                setColor(Color.argb(245, 15, 23, 42))
                 cornerRadius = dpToPx(24).toFloat()
                 setStroke(dpToPx(1), Color.parseColor("#38BDF8"))
             }
             elevation = dpToPx(12).toFloat()
         }
 
-        val statusTitle = TextView(this).apply {
-            text = "AA Lens • ${scanResult.blocks.size} detected"
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+        val modeBtn = TextView(this).apply {
+            text = currentScanMode.label
+            setTextColor(Color.parseColor("#FBBF24"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             setTypeface(typeface, Typeface.BOLD)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setPadding(dpToPx(8), dpToPx(6), dpToPx(8), dpToPx(6))
+            background = GradientDrawable().apply {
+                setColor(Color.argb(45, 251, 191, 36))
+                cornerRadius = dpToPx(12).toFloat()
+            }
+            setOnClickListener {
+                val modes = ScreenScanMode.entries
+                currentScanMode = modes[(modes.indexOf(currentScanMode) + 1) % modes.size]
+                Toast.makeText(this@AALensOverlayService, "Mode: ${currentScanMode.label}", Toast.LENGTH_SHORT).show()
+                captureAndTranslateCurrentScreen(lastCropRect)
+            }
+        }
+
+        val areaBtn = TextView(this).apply {
+            text = "Area"
+            setTextColor(Color.parseColor("#38BDF8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(dpToPx(8), dpToPx(6), dpToPx(8), dpToPx(6))
+            setOnClickListener { showAreaSelectorOverlay() }
+        }
+
+        val viewModeBtn = TextView(this).apply {
+            text = if (useReaderListMode) "AR" else "List"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(dpToPx(8), dpToPx(6), dpToPx(8), dpToPx(6))
+            setOnClickListener {
+                useReaderListMode = !useReaderListMode
+                showTranslatedOverlayCards(scanResult, targetLangCode, bijoyOnlyOutput)
+            }
         }
 
         val copyAllBtn = TextView(this).apply {
-            text = "Copy All"
+            text = "Copy"
             setTextColor(Color.parseColor("#34D399"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTypeface(typeface, Typeface.BOLD)
-            setPadding(dpToPx(10), dpToPx(8), dpToPx(10), dpToPx(8))
+            setPadding(dpToPx(8), dpToPx(6), dpToPx(8), dpToPx(6))
             setOnClickListener {
                 val allText = scanResult.blocks.joinToString("\n") { block ->
                     if (bijoyOnlyOutput && !block.translatedBijoyText.isNullOrBlank()) {
@@ -680,12 +923,19 @@ class AALensOverlayService : Service() {
         }
 
         val rescanBtn = TextView(this).apply {
-            text = "Rescan"
+            text = "Scan"
             setTextColor(Color.parseColor("#22D3EE"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTypeface(typeface, Typeface.BOLD)
-            setPadding(dpToPx(10), dpToPx(8), dpToPx(10), dpToPx(8))
-            setOnClickListener { captureAndTranslateCurrentScreen() }
+            setPadding(dpToPx(8), dpToPx(6), dpToPx(8), dpToPx(6))
+            setOnClickListener {
+                lastCropRect = null
+                captureAndTranslateCurrentScreen(null)
+            }
+        }
+
+        val spacer = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
         }
 
         val closeBtn = TextView(this).apply {
@@ -693,11 +943,14 @@ class AALensOverlayService : Service() {
             setTextColor(Color.parseColor("#FB7185"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             setTypeface(typeface, Typeface.BOLD)
-            setPadding(dpToPx(10), dpToPx(8), dpToPx(6), dpToPx(8))
+            setPadding(dpToPx(8), dpToPx(6), dpToPx(6), dpToPx(6))
             setOnClickListener { removeResultsOverlay() }
         }
 
-        controlBar.addView(statusTitle)
+        controlBar.addView(modeBtn)
+        controlBar.addView(spacer)
+        controlBar.addView(areaBtn)
+        controlBar.addView(viewModeBtn)
         controlBar.addView(copyAllBtn)
         controlBar.addView(rescanBtn)
         controlBar.addView(closeBtn)
@@ -707,32 +960,75 @@ class AALensOverlayService : Service() {
             FrameLayout.LayoutParams.WRAP_CONTENT
         ).apply {
             gravity = Gravity.TOP
-            setMargins(dpToPx(12), dpToPx(40), dpToPx(12), 0)
+            setMargins(dpToPx(10), dpToPx(38), dpToPx(10), 0)
         }
         root.addView(controlBar, barParams)
 
-        val minCardWidth = minOf(dpToPx(130), (screenW - dpToPx(16)).coerceAtLeast(1))
-        val minLeft = dpToPx(6)
-        val maxLeft = (screenW - minCardWidth - dpToPx(8)).coerceAtLeast(minLeft)
-        val minTop = dpToPx(96).coerceAtMost((screenH - dpToPx(40)).coerceAtLeast(0))
-        val maxTop = (screenH - dpToPx(80)).coerceAtLeast(minTop)
-
-        scanResult.blocks.forEach { block ->
-            val card = buildOverlayBlockCard(block, targetLangCode, bijoyOnlyOutput, bengaliTypeface)
-            val leftPx = (block.normalizedBounds.left * screenW).toInt().coerceIn(minLeft, maxLeft)
-            val topPx = (block.normalizedBounds.top * screenH).toInt().coerceIn(minTop, maxTop)
-            val maxAvailWidth = (screenW - leftPx - dpToPx(8)).coerceAtLeast(minCardWidth)
-            val maxCardWidth = ((block.normalizedBounds.width() * screenW).toInt() + dpToPx(24))
-                .coerceIn(minCardWidth, maxAvailWidth)
-
-            val cardParams = FrameLayout.LayoutParams(
-                maxCardWidth,
-                FrameLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                leftMargin = leftPx
-                topMargin = topPx
+        if (useReaderListMode) {
+            val scrollView = ScrollView(this).apply {
+                isVerticalScrollBarEnabled = true
             }
-            root.addView(card, cardParams)
+            val listCol = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dpToPx(12), dpToPx(8), dpToPx(12), dpToPx(24))
+            }
+            scanResult.blocks.forEach { block ->
+                val card = buildReaderListCard(block, targetLangCode, bijoyOnlyOutput, bengaliTypeface)
+                val lp = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    bottomMargin = dpToPx(10)
+                }
+                listCol.addView(card, lp)
+            }
+            scrollView.addView(listCol)
+            val listParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                (screenH * 0.72f).toInt()
+            ).apply {
+                gravity = Gravity.TOP
+                setMargins(dpToPx(8), dpToPx(96), dpToPx(8), dpToPx(16))
+            }
+            root.addView(scrollView, listParams)
+        } else {
+            val minCardWidth = minOf(dpToPx(130), (screenW - dpToPx(16)).coerceAtLeast(1))
+            val minLeft = dpToPx(6)
+            val maxLeft = (screenW - minCardWidth - dpToPx(8)).coerceAtLeast(minLeft)
+            val minTop = dpToPx(96).coerceAtMost((screenH - dpToPx(40)).coerceAtLeast(0))
+            val maxTop = (screenH - dpToPx(80)).coerceAtLeast(minTop)
+
+            // Resolve vertical overlaps so floating cards never stack on top of each other
+            val placedBoxes = mutableListOf<RectF>()
+            val estRowHeight = dpToPx(54).toFloat()
+
+            scanResult.blocks.forEach { block ->
+                val card = buildOverlayBlockCard(block, targetLangCode, bijoyOnlyOutput, bengaliTypeface)
+                val leftPx = (block.normalizedBounds.left * screenW).toInt().coerceIn(minLeft, maxLeft)
+                var topPx = (block.normalizedBounds.top * screenH).toInt().coerceIn(minTop, maxTop)
+                val maxAvailWidth = (screenW - leftPx - dpToPx(8)).coerceAtLeast(minCardWidth)
+                val maxCardWidth = ((block.normalizedBounds.width() * screenW).toInt() + dpToPx(24))
+                    .coerceIn(minCardWidth, maxAvailWidth)
+
+                val rightPx = (leftPx + maxCardWidth).toFloat()
+                placedBoxes.forEach { prev ->
+                    val horizOverlap = leftPx < prev.right && rightPx > prev.left
+                    if (horizOverlap && topPx < prev.bottom + dpToPx(6)) {
+                        topPx = (prev.bottom + dpToPx(6)).toInt().coerceIn(minTop, maxTop)
+                    }
+                }
+                val boxHeight = max(estRowHeight, block.normalizedBounds.height() * screenH)
+                placedBoxes.add(RectF(leftPx.toFloat(), topPx.toFloat(), rightPx, topPx + boxHeight))
+
+                val cardParams = FrameLayout.LayoutParams(
+                    maxCardWidth,
+                    FrameLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    leftMargin = leftPx
+                    topMargin = topPx
+                }
+                root.addView(card, cardParams)
+            }
         }
 
         val overlayParams = WindowManager.LayoutParams(
@@ -751,6 +1047,73 @@ class AALensOverlayService : Service() {
         runCatching { windowManager.addView(root, overlayParams) }
     }
 
+    private fun buildReaderListCard(
+        block: ScreenTextBlock,
+        targetLangCode: String,
+        bijoyOnlyOutput: Boolean,
+        bengaliTypeface: Typeface?
+    ): View {
+        val useBijoyOnly = bijoyOnlyOutput && !block.translatedBijoyText.isNullOrBlank()
+        val displayText = if (useBijoyOnly) block.translatedBijoyText!! else block.translatedText
+        val outIsBn = block.translatedBijoyText != null || (targetLangCode == "bn" && block.detectedSourceLang != "bn")
+
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dpToPx(14), dpToPx(12), dpToPx(14), dpToPx(12))
+            background = GradientDrawable().apply {
+                setColor(Color.argb(242, 15, 23, 42))
+                cornerRadius = dpToPx(16).toFloat()
+                setStroke(dpToPx(1), Color.parseColor("#38BDF8"))
+            }
+            elevation = dpToPx(6).toFloat()
+
+            val header = TextView(context).apply {
+                text = buildString {
+                    append(block.detectedSourceLang.uppercase())
+                    append(" -> ")
+                    append(if (outIsBn) "BN" else "EN")
+                    if (useBijoyOnly) append(" • BIJOY ONLY")
+                }
+                setTextColor(Color.parseColor("#38BDF8"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                setTypeface(typeface, Typeface.BOLD)
+            }
+
+            val sourceView = TextView(context).apply {
+                text = block.unicodeSourceText
+                setTextColor(Color.parseColor("#CBD5E1"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                setPadding(0, dpToPx(4), 0, dpToPx(4))
+            }
+
+            val translatedView = TextView(context).apply {
+                text = displayText
+                setTextColor(Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                setTypeface(
+                    if (!useBijoyOnly && outIsBn && bengaliTypeface != null) bengaliTypeface else typeface,
+                    Typeface.BOLD
+                )
+            }
+
+            addView(header)
+            addView(sourceView)
+            addView(translatedView)
+
+            setOnClickListener {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("AA Lens Translation", displayText))
+                val speechCode = if (outIsBn) "bn" else "en"
+                ttsManager.speak(block.translatedText, LanguageCatalog.byCode(speechCode).speechLocale)
+                Toast.makeText(
+                    context,
+                    if (useBijoyOnly) "Copied Bijoy & speaking" else "Copied exact translation & speaking",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
+
     private fun buildOverlayBlockCard(
         block: ScreenTextBlock,
         targetLangCode: String,
@@ -759,6 +1122,7 @@ class AALensOverlayService : Service() {
     ): View {
         val useBijoyOnly = bijoyOnlyOutput && !block.translatedBijoyText.isNullOrBlank()
         val displayText = if (useBijoyOnly) block.translatedBijoyText!! else block.translatedText
+        val outIsBn = block.translatedBijoyText != null || (targetLangCode == "bn" && block.detectedSourceLang != "bn")
 
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -775,6 +1139,8 @@ class AALensOverlayService : Service() {
 
             val tagText = buildString {
                 append(block.detectedSourceLang.uppercase())
+                append("→")
+                append(if (outIsBn) "BN" else "EN")
                 if (useBijoyOnly) append(" • BIJOY ONLY")
                 else if (block.isBijoyEncoded) append(" • BIJOY INPUT")
             }
@@ -789,7 +1155,7 @@ class AALensOverlayService : Service() {
                 text = displayText
                 setTextColor(Color.WHITE)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                if (!useBijoyOnly && targetLangCode == "bn" && bengaliTypeface != null) {
+                if (!useBijoyOnly && outIsBn && bengaliTypeface != null) {
                     typeface = bengaliTypeface
                 }
             }
@@ -800,7 +1166,8 @@ class AALensOverlayService : Service() {
             setOnClickListener {
                 val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 cm.setPrimaryClip(ClipData.newPlainText("AA Lens Translation", displayText))
-                ttsManager.speak(block.translatedText, LanguageCatalog.byCode(targetLangCode).speechLocale)
+                val speechCode = if (outIsBn) "bn" else "en"
+                ttsManager.speak(block.translatedText, LanguageCatalog.byCode(speechCode).speechLocale)
                 Toast.makeText(
                     context,
                     if (useBijoyOnly) "Copied Bijoy & speaking" else "Copied exact translation & speaking",
@@ -845,6 +1212,7 @@ class AALensOverlayService : Service() {
         super.onDestroy()
         captureTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
         hideScanningBanner()
+        removeAreaSelector()
         removeResultsOverlay()
         removeFloatingOrb()
         releaseCaptureResources()
@@ -858,6 +1226,7 @@ class AALensOverlayService : Service() {
         }
         captureThread?.quitSafely()
         captureThread = null
+        ocrEngine.release()
         translatorManager.release()
         ttsManager.release()
         serviceScope.cancel()
