@@ -592,8 +592,13 @@ fun TranslatorScreen(
                 }
             }
 
-            // 3D Translation Output Card (Unicode + Bijoy SutonnyMJ Copy Support)
+            // 3D Translation Output Card (Exact Translation by default, or Bijoy-Only when selected in Settings)
             AnimatedVisibility(visible = uiState.translatedUnicode.isNotBlank()) {
+                val useBijoyOnly = preferences.bijoyOnlyOutput &&
+                    targetLang.code == "bn" &&
+                    !uiState.translatedBijoy.isNullOrBlank()
+                val outputText = if (useBijoyOnly) uiState.translatedBijoy!! else uiState.translatedUnicode
+
                 Tactile3DCard(
                     enableInteractiveTilt = true,
                     containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
@@ -606,11 +611,23 @@ fun TranslatorScreen(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(
-                                text = "${targetLang.name} Output",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = MaterialTheme.colorScheme.primary
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = if (useBijoyOnly) "${targetLang.name} • Bijoy" else "${targetLang.name} Output",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                if (useBijoyOnly) {
+                                    StatusBadge3D(
+                                        text = "Bijoy Only",
+                                        icon = Icons.Rounded.AutoAwesome,
+                                        tint = MaterialTheme.colorScheme.secondary
+                                    )
+                                }
+                            }
                             Row {
                                 IconButton(
                                     onClick = onSpeakTarget,
@@ -633,71 +650,38 @@ fun TranslatorScreen(
                                 }
                                 IconButton(
                                     onClick = {
-                                        copyToClipboard(context, "Unicode Translation", uiState.translatedUnicode)
+                                        copyToClipboard(
+                                            context,
+                                            if (useBijoyOnly) "Bijoy Translation" else "Exact Translation",
+                                            outputText
+                                        )
                                     },
                                     modifier = Modifier.testTag("copy_unicode_button")
                                 ) {
                                     Icon(
                                         imageVector = Icons.Rounded.ContentCopy,
-                                        contentDescription = stringResource(R.string.cd_copy_unicode)
+                                        contentDescription = if (useBijoyOnly) {
+                                            stringResource(R.string.cd_copy_bijoy)
+                                        } else {
+                                            stringResource(R.string.cd_copy_unicode)
+                                        }
                                     )
                                 }
                             }
                         }
 
                         Text(
-                            text = uiState.translatedUnicode,
+                            text = outputText,
                             style = MaterialTheme.typography.headlineSmall.copy(
-                                fontFamily = if (targetLang.code == "bn") HindSiliguriFontFamily else MaterialTheme.typography.headlineSmall.fontFamily
+                                fontFamily = if (!useBijoyOnly && targetLang.code == "bn") {
+                                    HindSiliguriFontFamily
+                                } else {
+                                    MaterialTheme.typography.headlineSmall.fontFamily
+                                }
                             ),
                             color = MaterialTheme.colorScheme.onSurface,
                             modifier = Modifier.testTag("translated_unicode_text")
                         )
-
-                        // Bijoy ANSI (SutonnyMJ) Output Card when target is Bengali
-                        if (preferences.showBijoyOutput && !uiState.translatedBijoy.isNullOrBlank()) {
-                            Surface(
-                                shape = RoundedCornerShape(16.dp),
-                                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Column(
-                                    modifier = Modifier.padding(12.dp),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Text(
-                                            text = "Bijoy (SutonnyMJ) Encoding",
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = MaterialTheme.colorScheme.secondary
-                                        )
-                                        TextButton(
-                                            onClick = {
-                                                copyToClipboard(context, "Bijoy ANSI", uiState.translatedBijoy)
-                                            },
-                                            modifier = Modifier.testTag("copy_bijoy_button")
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.ContentCopy,
-                                                contentDescription = stringResource(R.string.cd_copy_bijoy),
-                                                modifier = Modifier.size(16.dp)
-                                            )
-                                            Spacer(modifier = Modifier.width(6.dp))
-                                            Text("Copy Bijoy")
-                                        }
-                                    }
-                                    Text(
-                                        text = uiState.translatedBijoy,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
-                        }
                     }
                 }
             }

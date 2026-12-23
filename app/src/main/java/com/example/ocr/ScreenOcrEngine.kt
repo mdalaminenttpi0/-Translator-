@@ -150,110 +150,106 @@ class ScreenOcrEngine(
         var anyBijoy = false
         val translatorPool = mutableMapOf<Pair<String, String>, Translator?>()
 
-        try {
-            visionText.textBlocks.forEachIndexed { index, block ->
-                val raw = block.text.trim()
-                if (raw.isNotEmpty()) {
-                    val isBijoy = autoDecodeBijoy && BijoyConverter.isLikelyBijoyAnsi(raw)
-                    if (isBijoy) anyBijoy = true
-                    val normalized = if (isBijoy) BijoyConverter.bijoyToUnicode(raw) else raw
+        visionText.textBlocks.forEachIndexed { index, block ->
+            val raw = block.text.trim()
+            if (raw.isNotEmpty()) {
+                val isBijoy = autoDecodeBijoy && BijoyConverter.isLikelyBijoyAnsi(raw)
+                if (isBijoy) anyBijoy = true
+                val normalized = if (isBijoy) BijoyConverter.bijoyToUnicode(raw) else raw
 
-                    val effectiveSource = if (autoDetectSourceLanguage) {
-                        detectBlockLanguage(
-                            normalizedText = normalized,
-                            isBijoy = isBijoy,
-                            fallback = fallbackSourceCode
+                val effectiveSource = if (autoDetectSourceLanguage) {
+                    detectBlockLanguage(
+                        normalizedText = normalized,
+                        isBijoy = isBijoy,
+                        fallback = fallbackSourceCode
+                    )
+                } else {
+                    fallbackSourceCode
+                }
+
+                // If auto-detected source already equals target, flip between English and Bengali
+                val effectiveTarget = if (effectiveSource == targetCode) {
+                    if (targetCode == TranslateLanguage.BENGALI) TranslateLanguage.ENGLISH else TranslateLanguage.BENGALI
+                } else {
+                    targetCode
+                }
+
+                val pairKey = effectiveSource to effectiveTarget
+                val outcome = if (effectiveSource == effectiveTarget) {
+                    TranslationOutcome.Error("Same language")
+                } else {
+                    val cachedTranslator = if (pairKey in translatorPool) {
+                        translatorPool[pairKey]
+                    } else {
+                        val acquired = translatorManager.acquireTranslator(
+                            sourceCode = effectiveSource,
+                            targetCode = effectiveTarget,
+                            offlineOnly = offlineOnly
+                        )
+                        acquired.getOrNull().also { translatorPool[pairKey] = it }
+                    }
+
+                    if (cachedTranslator != null) {
+                        translatorManager.translateWithClient(
+                            translator = cachedTranslator,
+                            rawInput = raw,
+                            targetCode = effectiveTarget,
+                            autoDecodeBijoy = autoDecodeBijoy
                         )
                     } else {
-                        fallbackSourceCode
-                    }
-
-                    // If auto-detected source already equals target, flip between English and Bengali
-                    val effectiveTarget = if (effectiveSource == targetCode) {
-                        if (targetCode == TranslateLanguage.BENGALI) TranslateLanguage.ENGLISH else TranslateLanguage.BENGALI
-                    } else {
-                        targetCode
-                    }
-
-                    val pairKey = effectiveSource to effectiveTarget
-                    val outcome = if (effectiveSource == effectiveTarget) {
-                        TranslationOutcome.Error("Same language")
-                    } else {
-                        val cachedTranslator = if (pairKey in translatorPool) {
-                            translatorPool[pairKey]
-                        } else {
-                            val acquired = translatorManager.acquireTranslator(
-                                sourceCode = effectiveSource,
-                                targetCode = effectiveTarget,
-                                offlineOnly = offlineOnly
-                            )
-                            acquired.getOrNull().also { translatorPool[pairKey] = it }
-                        }
-
-                        if (cachedTranslator != null) {
-                            translatorManager.translateWithClient(
-                                translator = cachedTranslator,
-                                rawInput = raw,
-                                targetCode = effectiveTarget,
-                                autoDecodeBijoy = autoDecodeBijoy
-                            )
-                        } else {
-                            TranslationOutcome.Error(
-                                if (offlineOnly) {
-                                    "Offline pack needed (${effectiveSource.uppercase()} -> ${effectiveTarget.uppercase()})"
-                                } else {
-                                    "Download ${effectiveTarget.uppercase()} pack (check network)"
-                                }
-                            )
-                        }
-                    }
-
-                    val box = block.boundingBox
-                    val normalizedRect = if (box != null) {
-                        RectF(
-                            (box.left.toFloat() / imgW).coerceIn(0f, 1f),
-                            (box.top.toFloat() / imgH).coerceIn(0f, 1f),
-                            (box.right.toFloat() / imgW).coerceIn(0f, 1f),
-                            (box.bottom.toFloat() / imgH).coerceIn(0f, 1f)
+                        TranslationOutcome.Error(
+                            if (offlineOnly) {
+                                "Offline pack needed (${effectiveSource.uppercase()} -> ${effectiveTarget.uppercase()})"
+                            } else {
+                                "Download ${effectiveTarget.uppercase()} pack (check network)"
+                            }
                         )
-                    } else {
-                        RectF(0.05f, 0.05f, 0.95f, 0.25f)
                     }
+                }
 
-                    when (outcome) {
-                        is TranslationOutcome.Success -> {
-                            blocks.add(
-                                ScreenTextBlock(
-                                    id = index,
-                                    rawText = raw,
-                                    unicodeSourceText = outcome.output.normalizedSourceText,
-                                    translatedText = outcome.output.translatedUnicode,
-                                    translatedBijoyText = outcome.output.translatedBijoy,
-                                    isBijoyEncoded = outcome.output.detectedBijoyInput,
-                                    detectedSourceLang = effectiveSource,
-                                    normalizedBounds = normalizedRect
-                                )
+                val box = block.boundingBox
+                val normalizedRect = if (box != null) {
+                    RectF(
+                        (box.left.toFloat() / imgW).coerceIn(0f, 1f),
+                        (box.top.toFloat() / imgH).coerceIn(0f, 1f),
+                        (box.right.toFloat() / imgW).coerceIn(0f, 1f),
+                        (box.bottom.toFloat() / imgH).coerceIn(0f, 1f)
+                    )
+                } else {
+                    RectF(0.05f, 0.05f, 0.95f, 0.25f)
+                }
+
+                when (outcome) {
+                    is TranslationOutcome.Success -> {
+                        blocks.add(
+                            ScreenTextBlock(
+                                id = index,
+                                rawText = raw,
+                                unicodeSourceText = outcome.output.normalizedSourceText,
+                                translatedText = outcome.output.translatedUnicode,
+                                translatedBijoyText = outcome.output.translatedBijoy,
+                                isBijoyEncoded = outcome.output.detectedBijoyInput,
+                                detectedSourceLang = effectiveSource,
+                                normalizedBounds = normalizedRect
                             )
-                        }
-                        is TranslationOutcome.Error -> {
-                            blocks.add(
-                                ScreenTextBlock(
-                                    id = index,
-                                    rawText = raw,
-                                    unicodeSourceText = normalized,
-                                    translatedText = outcome.message,
-                                    translatedBijoyText = null,
-                                    isBijoyEncoded = isBijoy,
-                                    detectedSourceLang = effectiveSource,
-                                    normalizedBounds = normalizedRect
-                                )
+                        )
+                    }
+                    is TranslationOutcome.Error -> {
+                        blocks.add(
+                            ScreenTextBlock(
+                                id = index,
+                                rawText = raw,
+                                unicodeSourceText = normalized,
+                                translatedText = outcome.message,
+                                translatedBijoyText = null,
+                                isBijoyEncoded = isBijoy,
+                                detectedSourceLang = effectiveSource,
+                                normalizedBounds = normalizedRect
                             )
-                        }
+                        )
                     }
                 }
             }
-        } finally {
-            translatorPool.values.filterNotNull().forEach { runCatching { it.close() } }
         }
 
         val combinedSource = blocks.joinToString("\n") { it.unicodeSourceText }

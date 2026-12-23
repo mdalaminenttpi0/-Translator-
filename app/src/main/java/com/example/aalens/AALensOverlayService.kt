@@ -213,6 +213,7 @@ class AALensOverlayService : Service() {
                 val (w, h) = getScreenBounds()
                 rebuildVirtualDisplay(projection, w, h)
                 AALensLiveState.setLiveActive(true)
+                AALensTileService.requestTileSync(this)
                 if (Settings.canDrawOverlays(this)) {
                     showFloatingOrb()
                 }
@@ -361,6 +362,7 @@ class AALensOverlayService : Service() {
         mediaProjection = null
         AALensLiveState.setLiveActive(false)
         AALensLiveState.setScanning(false)
+        AALensTileService.requestTileSync(this)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -567,7 +569,11 @@ class AALensOverlayService : Service() {
                             Toast.LENGTH_SHORT
                         ).show()
                     } else {
-                        showTranslatedOverlayCards(scanResult, prefs.targetLangCode)
+                        showTranslatedOverlayCards(
+                            scanResult = scanResult,
+                            targetLangCode = prefs.targetLangCode,
+                            bijoyOnlyOutput = prefs.bijoyOnlyOutput
+                        )
                     }
                 }.onFailure { err ->
                     Toast.makeText(
@@ -609,7 +615,11 @@ class AALensOverlayService : Service() {
         imageReader = null
     }
 
-    private fun showTranslatedOverlayCards(scanResult: ScreenScanResult, targetLangCode: String) {
+    private fun showTranslatedOverlayCards(
+        scanResult: ScreenScanResult,
+        targetLangCode: String,
+        bijoyOnlyOutput: Boolean
+    ) {
         if (!Settings.canDrawOverlays(this)) return
         removeResultsOverlay()
 
@@ -638,32 +648,57 @@ class AALensOverlayService : Service() {
         }
 
         val statusTitle = TextView(this).apply {
-            text = "AA Lens • ${scanResult.blocks.size} detected (tap card to copy/speak)"
+            text = "AA Lens • ${scanResult.blocks.size} detected"
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             setTypeface(typeface, Typeface.BOLD)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        val copyAllBtn = TextView(this).apply {
+            text = "Copy All"
+            setTextColor(Color.parseColor("#34D399"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(dpToPx(10), dpToPx(8), dpToPx(10), dpToPx(8))
+            setOnClickListener {
+                val allText = scanResult.blocks.joinToString("\n") { block ->
+                    if (bijoyOnlyOutput && !block.translatedBijoyText.isNullOrBlank()) {
+                        block.translatedBijoyText
+                    } else {
+                        block.translatedText
+                    }
+                }
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("AA Lens Screen Translation", allText))
+                Toast.makeText(
+                    this@AALensOverlayService,
+                    if (bijoyOnlyOutput) "Copied Bijoy text" else "Copied exact translation",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
         }
 
         val rescanBtn = TextView(this).apply {
             text = "Rescan"
             setTextColor(Color.parseColor("#22D3EE"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             setTypeface(typeface, Typeface.BOLD)
-            setPadding(dpToPx(12), dpToPx(8), dpToPx(12), dpToPx(8))
+            setPadding(dpToPx(10), dpToPx(8), dpToPx(10), dpToPx(8))
             setOnClickListener { captureAndTranslateCurrentScreen() }
         }
 
         val closeBtn = TextView(this).apply {
-            text = "Close ✕"
+            text = "✕"
             setTextColor(Color.parseColor("#FB7185"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             setTypeface(typeface, Typeface.BOLD)
-            setPadding(dpToPx(12), dpToPx(8), dpToPx(8), dpToPx(8))
+            setPadding(dpToPx(10), dpToPx(8), dpToPx(6), dpToPx(8))
             setOnClickListener { removeResultsOverlay() }
         }
 
         controlBar.addView(statusTitle)
+        controlBar.addView(copyAllBtn)
         controlBar.addView(rescanBtn)
         controlBar.addView(closeBtn)
 
@@ -683,7 +718,7 @@ class AALensOverlayService : Service() {
         val maxTop = (screenH - dpToPx(80)).coerceAtLeast(minTop)
 
         scanResult.blocks.forEach { block ->
-            val card = buildOverlayBlockCard(block, targetLangCode, bengaliTypeface)
+            val card = buildOverlayBlockCard(block, targetLangCode, bijoyOnlyOutput, bengaliTypeface)
             val leftPx = (block.normalizedBounds.left * screenW).toInt().coerceIn(minLeft, maxLeft)
             val topPx = (block.normalizedBounds.top * screenH).toInt().coerceIn(minTop, maxTop)
             val maxAvailWidth = (screenW - leftPx - dpToPx(8)).coerceAtLeast(minCardWidth)
@@ -719,8 +754,12 @@ class AALensOverlayService : Service() {
     private fun buildOverlayBlockCard(
         block: ScreenTextBlock,
         targetLangCode: String,
+        bijoyOnlyOutput: Boolean,
         bengaliTypeface: Typeface?
     ): View {
+        val useBijoyOnly = bijoyOnlyOutput && !block.translatedBijoyText.isNullOrBlank()
+        val displayText = if (useBijoyOnly) block.translatedBijoyText!! else block.translatedText
+
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dpToPx(10), dpToPx(7), dpToPx(10), dpToPx(7))
@@ -729,14 +768,15 @@ class AALensOverlayService : Service() {
                 cornerRadius = dpToPx(12).toFloat()
                 setStroke(
                     dpToPx(1),
-                    if (block.isBijoyEncoded) Color.parseColor("#22D3EE") else Color.parseColor("#818CF8")
+                    if (block.isBijoyEncoded || useBijoyOnly) Color.parseColor("#22D3EE") else Color.parseColor("#818CF8")
                 )
             }
             elevation = dpToPx(6).toFloat()
 
             val tagText = buildString {
                 append(block.detectedSourceLang.uppercase())
-                if (block.isBijoyEncoded) append(" • BIJOY")
+                if (useBijoyOnly) append(" • BIJOY ONLY")
+                else if (block.isBijoyEncoded) append(" • BIJOY INPUT")
             }
             val badge = TextView(context).apply {
                 text = tagText
@@ -746,10 +786,10 @@ class AALensOverlayService : Service() {
             }
 
             val translatedView = TextView(context).apply {
-                text = block.translatedText
+                text = displayText
                 setTextColor(Color.WHITE)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                if (targetLangCode == "bn" && bengaliTypeface != null) {
+                if (!useBijoyOnly && targetLangCode == "bn" && bengaliTypeface != null) {
                     typeface = bengaliTypeface
                 }
             }
@@ -759,10 +799,13 @@ class AALensOverlayService : Service() {
 
             setOnClickListener {
                 val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                val textToCopy = block.translatedBijoyText ?: block.translatedText
-                cm.setPrimaryClip(ClipData.newPlainText("AA Lens Translation", textToCopy))
+                cm.setPrimaryClip(ClipData.newPlainText("AA Lens Translation", displayText))
                 ttsManager.speak(block.translatedText, LanguageCatalog.byCode(targetLangCode).speechLocale)
-                Toast.makeText(context, "Copied & speaking translation", Toast.LENGTH_SHORT).show()
+                Toast.makeText(
+                    context,
+                    if (useBijoyOnly) "Copied Bijoy & speaking" else "Copied exact translation & speaking",
+                    Toast.LENGTH_SHORT
+                ).show()
             }
         }
     }
@@ -815,6 +858,7 @@ class AALensOverlayService : Service() {
         }
         captureThread?.quitSafely()
         captureThread = null
+        translatorManager.release()
         ttsManager.release()
         serviceScope.cancel()
     }
@@ -864,7 +908,7 @@ class AALensOverlayService : Service() {
             )
 
             val notification = NotificationCompat.Builder(context, CHANNEL_ID)
-                .setSmallIcon(android.R.drawable.ic_menu_search)
+                .setSmallIcon(R.drawable.ic_aa_lens_tile)
                 .setContentTitle(context.getString(R.string.notif_title))
                 .setContentText(context.getString(R.string.notif_text_standby))
                 .setContentIntent(openAppIntent)
@@ -907,7 +951,7 @@ class AALensOverlayService : Service() {
             )
 
             return NotificationCompat.Builder(context, CHANNEL_ID)
-                .setSmallIcon(android.R.drawable.ic_menu_search)
+                .setSmallIcon(R.drawable.ic_aa_lens_tile)
                 .setContentTitle(context.getString(R.string.notif_title))
                 .setContentText(context.getString(R.string.notif_text_active))
                 .setContentIntent(openAppIntent)

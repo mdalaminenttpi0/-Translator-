@@ -411,6 +411,8 @@ fun ScreenScanScreen(
                         if (!uiState.isScanning && uiState.showArOverlay && scanResult != null) {
                             scanResult.blocks.forEach { block ->
                                 val isSelected = uiState.selectedBlockId == block.id
+                                val useBijoyOnly = preferences.bijoyOnlyOutput && !block.translatedBijoyText.isNullOrBlank()
+                                val displayBlockText = if (useBijoyOnly) block.translatedBijoyText!! else block.translatedText
                                 val leftPx = (block.normalizedBounds.left * boxWidthPx).roundToInt()
                                 val topPx = (block.normalizedBounds.top * boxHeightPx).roundToInt()
                                 val widthDp = ((block.normalizedBounds.width() * maxWidth.value).coerceAtLeast(72f)).dp
@@ -433,9 +435,13 @@ fun ScreenScanScreen(
                                     shadowElevation = 6.dp
                                 ) {
                                     Text(
-                                        text = block.translatedText,
+                                        text = displayBlockText,
                                         style = MaterialTheme.typography.labelMedium.copy(
-                                            fontFamily = if (targetLang.code == "bn") HindSiliguriFontFamily else MaterialTheme.typography.labelMedium.fontFamily
+                                            fontFamily = if (!useBijoyOnly && targetLang.code == "bn") {
+                                                HindSiliguriFontFamily
+                                            } else {
+                                                MaterialTheme.typography.labelMedium.fontFamily
+                                            }
                                         ),
                                         color = Color.White,
                                         maxLines = 3,
@@ -481,6 +487,9 @@ fun ScreenScanScreen(
 
                     scanResult.blocks.forEach { block ->
                         val isSelected = uiState.selectedBlockId == block.id
+                        val useBijoyOnly = preferences.bijoyOnlyOutput && !block.translatedBijoyText.isNullOrBlank()
+                        val displayBlockText = if (useBijoyOnly) block.translatedBijoyText!! else block.translatedText
+
                         Tactile3DCard(
                             bevelDepth = if (isSelected) 6.dp else 3.dp,
                             containerColor = if (isSelected) {
@@ -505,7 +514,14 @@ fun ScreenScanScreen(
                                         )
                                         if (block.isBijoyEncoded) {
                                             Text(
-                                                text = "• Bijoy Decoded",
+                                                text = "• Bijoy Input",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = MaterialTheme.colorScheme.secondary
+                                            )
+                                        }
+                                        if (useBijoyOnly) {
+                                            Text(
+                                                text = "• Bijoy Only",
                                                 style = MaterialTheme.typography.labelMedium,
                                                 color = MaterialTheme.colorScheme.secondary
                                             )
@@ -521,11 +537,19 @@ fun ScreenScanScreen(
                                             )
                                         }
                                         IconButton(onClick = {
-                                            copyToClipboard(context, "Translated Block", block.translatedText)
+                                            copyToClipboard(
+                                                context,
+                                                if (useBijoyOnly) "Bijoy Translation" else "Exact Translation",
+                                                displayBlockText
+                                            )
                                         }) {
                                             Icon(
                                                 imageVector = Icons.Rounded.ContentCopy,
-                                                contentDescription = stringResource(R.string.cd_copy_unicode),
+                                                contentDescription = if (useBijoyOnly) {
+                                                    stringResource(R.string.cd_copy_bijoy)
+                                                } else {
+                                                    stringResource(R.string.cd_copy_unicode)
+                                                },
                                                 modifier = Modifier.size(20.dp)
                                             )
                                         }
@@ -538,39 +562,16 @@ fun ScreenScanScreen(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                                 Text(
-                                    text = block.translatedText,
+                                    text = displayBlockText,
                                     style = MaterialTheme.typography.titleMedium.copy(
-                                        fontFamily = if (targetLang.code == "bn") HindSiliguriFontFamily else MaterialTheme.typography.titleMedium.fontFamily
+                                        fontFamily = if (!useBijoyOnly && targetLang.code == "bn") {
+                                            HindSiliguriFontFamily
+                                        } else {
+                                            MaterialTheme.typography.titleMedium.fontFamily
+                                        }
                                     ),
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
-                                if (!block.translatedBijoyText.isNullOrBlank()) {
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(10.dp))
-                                            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f))
-                                            .clickable {
-                                                copyToClipboard(context, "Bijoy Block", block.translatedBijoyText)
-                                            }
-                                            .padding(horizontal = 10.dp, vertical = 6.dp),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Text(
-                                            text = "Bijoy: ${block.translatedBijoyText}",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        Text(
-                                            text = "Copy",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.secondary
-                                        )
-                                    }
-                                }
                             }
                         }
                     }

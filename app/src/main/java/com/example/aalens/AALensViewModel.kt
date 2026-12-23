@@ -436,13 +436,14 @@ class AALensViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch { prefsRepo.setOfflineOnlyMode(enabled) }
     }
 
-    fun setShowBijoyOutput(enabled: Boolean) {
-        viewModelScope.launch { prefsRepo.setShowBijoyOutput(enabled) }
+    fun setBijoyOnlyOutput(enabled: Boolean) {
+        viewModelScope.launch { prefsRepo.setBijoyOnlyOutput(enabled) }
     }
 
     override fun onCleared() {
         super.onCleared()
         runCatching { connectivityManager.unregisterNetworkCallback(networkCallback) }
+        translatorManager.release()
         voiceManager.release()
         ttsManager.release()
     }

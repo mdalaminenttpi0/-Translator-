@@ -79,10 +79,15 @@ class QuickTranslateActivity : ComponentActivity() {
                 val translator = remember { OfflineTranslatorManager() }
                 val prefsRepo = remember { AALensPreferencesRepository(context) }
 
+                androidx.compose.runtime.DisposableEffect(translator) {
+                    onDispose { translator.release() }
+                }
+
                 var isLoading by remember { mutableStateOf(true) }
                 var decodedBijoy by remember { mutableStateOf<String?>(null) }
                 var translatedUnicode by remember { mutableStateOf("") }
                 var translatedBijoy by remember { mutableStateOf<String?>(null) }
+                var bijoyOnlyOutput by remember { mutableStateOf(false) }
                 var errorMsg by remember { mutableStateOf<String?>(null) }
                 var sourceCode by remember { mutableStateOf("en") }
                 var targetCode by remember { mutableStateOf("bn") }
@@ -95,6 +100,7 @@ class QuickTranslateActivity : ComponentActivity() {
                     }
 
                     val prefs = prefsRepo.preferencesFlow.first()
+                    bijoyOnlyOutput = prefs.bijoyOnlyOutput
                     val isBijoy = prefs.autoDecodeBijoy && BijoyConverter.isLikelyBijoyAnsi(selectedText)
                     val detectedBn = isBijoy || BijoyConverter.containsBengaliUnicode(selectedText)
 
@@ -206,6 +212,9 @@ class QuickTranslateActivity : ComponentActivity() {
                                     color = MaterialTheme.colorScheme.error
                                 )
                             } else {
+                                val useBijoyOnly = bijoyOnlyOutput && !translatedBijoy.isNullOrBlank()
+                                val displayText = if (useBijoyOnly) translatedBijoy!! else translatedUnicode
+
                                 Surface(
                                     shape = RoundedCornerShape(16.dp),
                                     color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f),
@@ -213,15 +222,23 @@ class QuickTranslateActivity : ComponentActivity() {
                                 ) {
                                     Column(modifier = Modifier.padding(14.dp)) {
                                         Text(
-                                            text = LanguageCatalog.byCode(targetCode).name,
+                                            text = if (useBijoyOnly) {
+                                                "${LanguageCatalog.byCode(targetCode).name} • Bijoy Only"
+                                            } else {
+                                                LanguageCatalog.byCode(targetCode).name
+                                            },
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.primary
                                         )
                                         Spacer(modifier = Modifier.height(4.dp))
                                         Text(
-                                            text = translatedUnicode,
+                                            text = displayText,
                                             style = MaterialTheme.typography.titleLarge.copy(
-                                                fontFamily = if (targetCode == "bn") HindSiliguriFontFamily else MaterialTheme.typography.titleLarge.fontFamily
+                                                fontFamily = if (!useBijoyOnly && targetCode == "bn") {
+                                                    HindSiliguriFontFamily
+                                                } else {
+                                                    MaterialTheme.typography.titleLarge.fontFamily
+                                                }
                                             )
                                         )
                                     }
@@ -242,17 +259,17 @@ class QuickTranslateActivity : ComponentActivity() {
                                         )
                                     }
                                     TextButton(onClick = {
-                                        copyToClipboard(context, "Unicode", translatedUnicode)
+                                        copyToClipboard(
+                                            context,
+                                            if (useBijoyOnly) "Bijoy Translation" else "Exact Translation",
+                                            displayText
+                                        )
                                     }) {
                                         Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                                        Text(" Copy Unicode", modifier = Modifier.padding(start = 4.dp))
-                                    }
-                                    if (!translatedBijoy.isNullOrBlank()) {
-                                        TextButton(onClick = {
-                                            copyToClipboard(context, "Bijoy", translatedBijoy!!)
-                                        }) {
-                                            Text("Copy Bijoy")
-                                        }
+                                        Text(
+                                            text = if (useBijoyOnly) " Copy Bijoy" else " Copy",
+                                            modifier = Modifier.padding(start = 4.dp)
+                                        )
                                     }
                                 }
                             }

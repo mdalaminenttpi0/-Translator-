@@ -272,7 +272,7 @@ fun AALensApp(
                                 onDeletePack = viewModel::deleteLanguagePack,
                                 onSetAutoDecodeBijoy = viewModel::setAutoDecodeBijoy,
                                 onSetOfflineOnly = viewModel::setOfflineOnlyMode,
-                                onSetShowBijoyOutput = viewModel::setShowBijoyOutput
+                                onSetBijoyOnlyOutput = viewModel::setBijoyOnlyOutput
                             )
                         }
                     }

@@ -4,7 +4,7 @@
     <string name="nav_translator">Translate</string>
     <string name="nav_screen_ocr">Screen Scan</string>
     <string name="nav_bijoy_studio">Bijoy Lab</string>
-    <string name="nav_offline_packs">Offline</string>
+    <string name="nav_offline_packs">Settings</string>
     <string name="cd_swap_languages">Swap source and target languages</string>
     <string name="cd_voice_input">Start voice input</string>
     <string name="cd_stop_voice">Stop listening</string>
@@ -27,4 +27,6 @@
     <string name="notif_action_turn_on">Turn ON</string>
     <string name="notif_action_turn_off">Turn OFF</string>
     <string name="notif_action_scan_now">Scan Screen</string>
+    <string name="tile_subtitle_active">ON • Tap to turn off</string>
+    <string name="tile_subtitle_inactive">Tap to activate</string>
 </resources>

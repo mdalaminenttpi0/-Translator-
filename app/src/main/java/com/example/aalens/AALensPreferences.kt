@@ -18,7 +18,7 @@ data class AALensPreferences(
     val targetLangCode: String = TranslateLanguage.BENGALI,
     val autoDecodeBijoy: Boolean = true,
     val offlineOnlyMode: Boolean = false,
-    val showBijoyOutput: Boolean = true
+    val bijoyOnlyOutput: Boolean = false
 )
 
 class AALensPreferencesRepository(private val context: Context) {
@@ -28,7 +28,7 @@ class AALensPreferencesRepository(private val context: Context) {
         val TARGET_LANG = stringPreferencesKey("target_lang")
         val AUTO_BIJOY = booleanPreferencesKey("auto_bijoy")
         val OFFLINE_ONLY = booleanPreferencesKey("offline_only")
-        val SHOW_BIJOY_OUTPUT = booleanPreferencesKey("show_bijoy_output")
+        val BIJOY_ONLY_OUTPUT = booleanPreferencesKey("bijoy_only_output")
     }
 
     val preferencesFlow: Flow<AALensPreferences> = context.aaLensDataStore.data.map { prefs ->
@@ -37,7 +37,7 @@ class AALensPreferencesRepository(private val context: Context) {
             targetLangCode = prefs[Keys.TARGET_LANG] ?: TranslateLanguage.BENGALI,
             autoDecodeBijoy = prefs[Keys.AUTO_BIJOY] ?: true,
             offlineOnlyMode = prefs[Keys.OFFLINE_ONLY] ?: false,
-            showBijoyOutput = prefs[Keys.SHOW_BIJOY_OUTPUT] ?: true
+            bijoyOnlyOutput = prefs[Keys.BIJOY_ONLY_OUTPUT] ?: false
         )
     }
 
@@ -56,7 +56,7 @@ class AALensPreferencesRepository(private val context: Context) {
         context.aaLensDataStore.edit { it[Keys.OFFLINE_ONLY] = enabled }
     }
 
-    suspend fun setShowBijoyOutput(enabled: Boolean) {
-        context.aaLensDataStore.edit { it[Keys.SHOW_BIJOY_OUTPUT] = enabled }
+    suspend fun setBijoyOnlyOutput(enabled: Boolean) {
+        context.aaLensDataStore.edit { it[Keys.BIJOY_ONLY_OUTPUT] = enabled }
     }
 }

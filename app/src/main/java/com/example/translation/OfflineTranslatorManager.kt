@@ -13,6 +13,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.tasks.await
 
+import java.util.concurrent.ConcurrentHashMap
+
 data class TranslationOutput(
     val normalizedSourceText: String,
     val translatedUnicode: String,
@@ -28,11 +30,12 @@ sealed interface TranslationOutcome {
 
 /**
  * Manages Google ML Kit on-device offline translation models and Bijoy ANSI <-> Unicode
- * preprocessing/postprocessing.
+ * preprocessing/postprocessing, caching warmed Translator clients across scans.
  */
 class OfflineTranslatorManager {
 
     private val modelManager = RemoteModelManager.getInstance()
+    private val activeTranslators = ConcurrentHashMap<Pair<String, String>, Translator>()
 
     private val _downloadedModels = MutableStateFlow<Set<String>>(emptySet())
     val downloadedModels: StateFlow<Set<String>> = _downloadedModels.asStateFlow()
@@ -64,6 +67,9 @@ class OfflineTranslatorManager {
 
     suspend fun deleteModel(languageCode: String): Result<Unit> {
         return try {
+            activeTranslators.keys.filter { it.first == languageCode || it.second == languageCode }.forEach { key ->
+                activeTranslators.remove(key)?.let { runCatching { it.close() } }
+            }
             val model = TranslateRemoteModel.Builder(languageCode).build()
             modelManager.deleteDownloadedModel(model).await()
             refreshDownloadedModels()
@@ -80,14 +86,20 @@ class OfflineTranslatorManager {
     }
 
     /**
-     * Opens and warms a reusable ML Kit Translator for batch screen scanning.
-     * Caller is responsible for closing the returned Translator.
+     * Opens, warms, and caches an ML Kit Translator for fast repeated & batch screen scanning.
      */
     suspend fun acquireTranslator(
         sourceCode: String,
         targetCode: String,
         offlineOnly: Boolean
     ): Result<Translator> {
+        val key = sourceCode to targetCode
+        activeTranslators[key]?.let { cached ->
+            if (sourceCode in _downloadedModels.value && targetCode in _downloadedModels.value) {
+                return Result.success(cached)
+            }
+        }
+
         refreshDownloadedModels()
         val pairReady = sourceCode in _downloadedModels.value && targetCode in _downloadedModels.value
         if (offlineOnly && !pairReady) {
@@ -98,6 +110,10 @@ class OfflineTranslatorManager {
             return Result.failure(
                 IllegalStateException("Offline mode active: download $missing pack(s) first.")
             )
+        }
+
+        activeTranslators[key]?.let { cached ->
+            if (pairReady) return Result.success(cached)
         }
 
         val options = TranslatorOptions.Builder()
@@ -112,7 +128,13 @@ class OfflineTranslatorManager {
                 translator.downloadModelIfNeeded(conditions).await()
                 refreshDownloadedModels()
             }
-            Result.success(translator)
+            val previous = activeTranslators.putIfAbsent(key, translator)
+            if (previous != null) {
+                translator.close()
+                Result.success(previous)
+            } else {
+                Result.success(translator)
+            }
         } catch (e: Exception) {
             translator.close()
             Result.failure(e)
@@ -190,10 +212,11 @@ class OfflineTranslatorManager {
             )
         }
 
-        return try {
-            translateWithClient(translator, trimmed, targetCode, autoDecodeBijoy)
-        } finally {
-            translator.close()
-        }
+        return translateWithClient(translator, trimmed, targetCode, autoDecodeBijoy)
+    }
+
+    fun release() {
+        activeTranslators.values.forEach { runCatching { it.close() } }
+        activeTranslators.clear()
     }
 }
