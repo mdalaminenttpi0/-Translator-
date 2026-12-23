@@ -1,10 +1,16 @@
 package com.example.ui.screens
 
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -65,13 +71,19 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import coil.compose.AsyncImage
+import androidx.compose.material3.Switch
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.aalens.AALensLiveState
+import com.example.aalens.AALensOverlayService
 import com.example.aalens.AALensPreferences
+import com.example.aalens.ScreenCaptureAuthActivity
 import com.example.aalens.ScreenScanUiState
 import com.example.translation.LanguageCatalog
 import com.example.ui.components.StatusBadge3D
 import com.example.ui.components.Tactile3DButton
 import com.example.ui.components.Tactile3DCard
+import com.example.ui.theme.EmeraldOffline
 import com.example.ui.theme.HindSiliguriFontFamily
 import java.io.File
 import kotlin.math.roundToInt
@@ -104,6 +116,19 @@ fun ScreenScanScreen(
         }
     }
 
+    val isLiveScreenActive by AALensLiveState.isLiveActive.collectAsStateWithLifecycle()
+
+    val notifPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            AALensOverlayService.postStandbyNotification(context)
+        } else {
+            Toast.makeText(context, "Allow notifications for quick screen toggle.", Toast.LENGTH_SHORT).show()
+        }
+        context.startActivity(Intent(context, ScreenCaptureAuthActivity::class.java))
+    }
+
     val sourceLang = LanguageCatalog.byCode(preferences.sourceLangCode)
     val targetLang = LanguageCatalog.byCode(preferences.targetLangCode)
 
@@ -126,10 +151,96 @@ fun ScreenScanScreen(
                     style = MaterialTheme.typography.headlineMedium
                 )
                 Text(
-                    text = "${sourceLang.name} -> ${targetLang.name} • Auto-decodes Bijoy ANSI text in screenshots",
+                    text = "Auto-detects words, sentences & Bijoy ANSI -> ${targetLang.name}",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+            }
+
+            // Live Mobile Screen & Notification Toggle Card
+            Tactile3DCard(
+                containerColor = if (isLiveScreenActive) {
+                    MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f)
+                } else {
+                    MaterialTheme.colorScheme.surface
+                },
+                highlightColor = MaterialTheme.colorScheme.secondary.copy(alpha = 0.55f),
+                contentPadding = PaddingValues(14.dp)
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.AutoAwesome,
+                            contentDescription = null,
+                            tint = if (isLiveScreenActive) EmeraldOffline else MaterialTheme.colorScheme.secondary
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Live Mobile Screen Translator",
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                            Text(
+                                text = if (isLiveScreenActive) {
+                                    "ON • Floating orb & notification button active across all apps."
+                                } else {
+                                    "Turn ON to translate your home screen or any app automatically."
+                                },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = isLiveScreenActive,
+                            onCheckedChange = { enable ->
+                                if (enable) {
+                                    val needsNotifPerm = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                        ContextCompat.checkSelfPermission(
+                                            context,
+                                            Manifest.permission.POST_NOTIFICATIONS
+                                        ) != PackageManager.PERMISSION_GRANTED
+                                    if (needsNotifPerm) {
+                                        notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                    } else {
+                                        AALensOverlayService.postStandbyNotification(context)
+                                        context.startActivity(Intent(context, ScreenCaptureAuthActivity::class.java))
+                                    }
+                                } else {
+                                    context.startService(
+                                        Intent(context, AALensOverlayService::class.java).apply {
+                                            action = AALensOverlayService.ACTION_TURN_OFF
+                                        }
+                                    )
+                                }
+                            },
+                            modifier = Modifier.testTag("screen_tab_live_switch")
+                        )
+                    }
+                    if (isLiveScreenActive) {
+                        Tactile3DButton(
+                            onClick = {
+                                if (AALensLiveState.isLiveActive.value) {
+                                    runCatching {
+                                        context.startService(
+                                            Intent(context, AALensOverlayService::class.java).apply {
+                                                action = AALensOverlayService.ACTION_SCAN_SCREEN
+                                            }
+                                        )
+                                    }
+                                } else {
+                                    context.startActivity(Intent(context, ScreenCaptureAuthActivity::class.java))
+                                }
+                            },
+                            containerColor = EmeraldOffline,
+                            modifier = Modifier.testTag("scan_current_screen_button")
+                        ) {
+                            Text("Scan Screen Now", fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
             }
 
             // Pick Screenshot / Camera Capture 3D Action Row

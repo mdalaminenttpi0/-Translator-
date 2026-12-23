@@ -36,12 +36,16 @@ fun AALensIntroScreen(
     }
 
     val mediaPlayerHolder = remember { arrayOfNulls<MediaPlayer>(1) }
+    val isPreparedHolder = remember { booleanArrayOf(false) }
 
     DisposableEffect(Unit) {
         onDispose {
+            isPreparedHolder[0] = false
             runCatching {
-                mediaPlayerHolder[0]?.stop()
-                mediaPlayerHolder[0]?.release()
+                mediaPlayerHolder[0]?.let { mp ->
+                    if (mp.isPlaying) mp.stop()
+                    mp.release()
+                }
             }
             mediaPlayerHolder[0] = null
         }
@@ -65,13 +69,21 @@ fun AALensIntroScreen(
                             height: Int
                         ) {
                             val surface = Surface(surfaceTexture)
+                            isPreparedHolder[0] = false
                             val player = MediaPlayer().apply {
                                 setSurface(surface)
-                                setDataSource(ctx, videoUri)
+                                runCatching { setDataSource(ctx, videoUri) }
+                                    .onFailure {
+                                        currentOnComplete()
+                                        return@apply
+                                    }
                                 isLooping = false
                                 setOnPreparedListener { mp ->
-                                    applyCenterCropTransform(textureView, mp.videoWidth, mp.videoHeight)
-                                    mp.start()
+                                    isPreparedHolder[0] = true
+                                    runCatching {
+                                        applyCenterCropTransform(textureView, mp.videoWidth, mp.videoHeight)
+                                        mp.start()
+                                    }.onFailure { currentOnComplete() }
                                 }
                                 setOnVideoSizeChangedListener { _, vw, vh ->
                                     applyCenterCropTransform(textureView, vw, vh)
@@ -83,7 +95,7 @@ fun AALensIntroScreen(
                                     currentOnComplete()
                                     true
                                 }
-                                prepareAsync()
+                                runCatching { prepareAsync() }.onFailure { currentOnComplete() }
                             }
                             mediaPlayerHolder[0] = player
                         }
@@ -93,15 +105,22 @@ fun AALensIntroScreen(
                             width: Int,
                             height: Int
                         ) {
-                            mediaPlayerHolder[0]?.let { mp ->
-                                applyCenterCropTransform(this@apply, mp.videoWidth, mp.videoHeight)
+                            if (isPreparedHolder[0]) {
+                                mediaPlayerHolder[0]?.let { mp ->
+                                    runCatching {
+                                        applyCenterCropTransform(this@apply, mp.videoWidth, mp.videoHeight)
+                                    }
+                                }
                             }
                         }
 
                         override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
+                            isPreparedHolder[0] = false
                             runCatching {
-                                mediaPlayerHolder[0]?.stop()
-                                mediaPlayerHolder[0]?.release()
+                                mediaPlayerHolder[0]?.let { mp ->
+                                    if (mp.isPlaying) mp.stop()
+                                    mp.release()
+                                }
                             }
                             mediaPlayerHolder[0] = null
                             return true

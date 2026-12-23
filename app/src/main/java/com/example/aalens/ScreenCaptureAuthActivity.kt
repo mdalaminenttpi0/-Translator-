@@ -47,13 +47,21 @@ class ScreenCaptureAuthActivity : ComponentActivity() {
         super.onResume()
         if (waitingForOverlayReturn) {
             waitingForOverlayReturn = false
-            if (Settings.canDrawOverlays(this)) {
-                requestMediaProjection()
-            } else {
-                Toast.makeText(this, "Overlay permission required for floating screen translation.", Toast.LENGTH_SHORT).show()
-                AALensOverlayService.postStandbyNotification(this)
-                finish()
-            }
+            window.decorView.postDelayed({
+                if (!isFinishing && !isDestroyed) {
+                    if (Settings.canDrawOverlays(this)) {
+                        requestMediaProjection()
+                    } else {
+                        Toast.makeText(
+                            this,
+                            "Overlay permission required for floating screen translation.",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        AALensOverlayService.postStandbyNotification(this)
+                        finish()
+                    }
+                }
+            }, 150L)
         }
     }
 

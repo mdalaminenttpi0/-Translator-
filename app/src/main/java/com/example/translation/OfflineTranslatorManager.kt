@@ -5,6 +5,7 @@ import com.google.mlkit.common.model.DownloadConditions
 import com.google.mlkit.common.model.RemoteModelManager
 import com.google.mlkit.nl.translate.TranslateRemoteModel
 import com.google.mlkit.nl.translate.Translation
+import com.google.mlkit.nl.translate.Translator
 import com.google.mlkit.nl.translate.TranslatorOptions
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -78,6 +79,81 @@ class OfflineTranslatorManager {
         return sourceCode in downloaded && targetCode in downloaded
     }
 
+    /**
+     * Opens and warms a reusable ML Kit Translator for batch screen scanning.
+     * Caller is responsible for closing the returned Translator.
+     */
+    suspend fun acquireTranslator(
+        sourceCode: String,
+        targetCode: String,
+        offlineOnly: Boolean
+    ): Result<Translator> {
+        refreshDownloadedModels()
+        val pairReady = sourceCode in _downloadedModels.value && targetCode in _downloadedModels.value
+        if (offlineOnly && !pairReady) {
+            val missing = buildList {
+                if (sourceCode !in _downloadedModels.value) add(LanguageCatalog.byCode(sourceCode).name)
+                if (targetCode !in _downloadedModels.value) add(LanguageCatalog.byCode(targetCode).name)
+            }.joinToString(" & ")
+            return Result.failure(
+                IllegalStateException("Offline mode active: download $missing pack(s) first.")
+            )
+        }
+
+        val options = TranslatorOptions.Builder()
+            .setSourceLanguage(sourceCode)
+            .setTargetLanguage(targetCode)
+            .build()
+        val translator = Translation.getClient(options)
+        return try {
+            if (!pairReady) {
+                _downloadingModels.update { it + sourceCode + targetCode }
+                val conditions = DownloadConditions.Builder().build()
+                translator.downloadModelIfNeeded(conditions).await()
+                refreshDownloadedModels()
+            }
+            Result.success(translator)
+        } catch (e: Exception) {
+            translator.close()
+            Result.failure(e)
+        } finally {
+            _downloadingModels.update { it - sourceCode - targetCode }
+        }
+    }
+
+    suspend fun translateWithClient(
+        translator: Translator,
+        rawInput: String,
+        targetCode: String,
+        autoDecodeBijoy: Boolean
+    ): TranslationOutcome {
+        val trimmed = rawInput.trim()
+        if (trimmed.isEmpty()) {
+            return TranslationOutcome.Error("Empty text")
+        }
+        val isBijoyInput = autoDecodeBijoy && BijoyConverter.isLikelyBijoyAnsi(trimmed)
+        val normalizedInput = if (isBijoyInput) BijoyConverter.bijoyToUnicode(trimmed) else trimmed
+        return try {
+            val translated = translator.translate(normalizedInput).await()
+            val bijoyOutput = if (targetCode == "bn") {
+                BijoyConverter.unicodeToBijoy(translated)
+            } else {
+                null
+            }
+            TranslationOutcome.Success(
+                TranslationOutput(
+                    normalizedSourceText = normalizedInput,
+                    translatedUnicode = translated,
+                    translatedBijoy = bijoyOutput,
+                    detectedBijoyInput = isBijoyInput,
+                    usedOfflineModel = true
+                )
+            )
+        } catch (e: Exception) {
+            TranslationOutcome.Error(e.localizedMessage ?: "Translation failed.")
+        }
+    }
+
     suspend fun translate(
         rawInput: String,
         sourceCode: String,
@@ -106,54 +182,17 @@ class OfflineTranslatorManager {
             )
         }
 
-        refreshDownloadedModels()
-        val pairReady = sourceCode in _downloadedModels.value && targetCode in _downloadedModels.value
-        if (offlineOnly && !pairReady) {
-            val missing = buildList {
-                if (sourceCode !in _downloadedModels.value) add(LanguageCatalog.byCode(sourceCode).name)
-                if (targetCode !in _downloadedModels.value) add(LanguageCatalog.byCode(targetCode).name)
-            }.joinToString(" & ")
+        val clientResult = acquireTranslator(sourceCode, targetCode, offlineOnly)
+        val translator = clientResult.getOrElse { err ->
             return TranslationOutcome.Error(
-                message = "Offline mode active: download $missing language pack(s) in Offline tab first.",
+                message = err.localizedMessage ?: "Translation failed. Check language packs.",
                 needsModelDownload = true
             )
         }
 
-        val options = TranslatorOptions.Builder()
-            .setSourceLanguage(sourceCode)
-            .setTargetLanguage(targetCode)
-            .build()
-        val translator = Translation.getClient(options)
-
         return try {
-            if (!pairReady) {
-                _downloadingModels.update { it + sourceCode + targetCode }
-                val conditions = DownloadConditions.Builder().build()
-                translator.downloadModelIfNeeded(conditions).await()
-                refreshDownloadedModels()
-            }
-            val translated = translator.translate(normalizedInput).await()
-            val bijoyOutput = if (targetCode == "bn") {
-                BijoyConverter.unicodeToBijoy(translated)
-            } else {
-                null
-            }
-            TranslationOutcome.Success(
-                TranslationOutput(
-                    normalizedSourceText = normalizedInput,
-                    translatedUnicode = translated,
-                    translatedBijoy = bijoyOutput,
-                    detectedBijoyInput = isBijoyInput,
-                    usedOfflineModel = true
-                )
-            )
-        } catch (e: Exception) {
-            TranslationOutcome.Error(
-                message = e.localizedMessage ?: "Translation failed. Check language packs.",
-                needsModelDownload = !pairReady
-            )
+            translateWithClient(translator, trimmed, targetCode, autoDecodeBijoy)
         } finally {
-            _downloadingModels.update { it - sourceCode - targetCode }
             translator.close()
         }
     }

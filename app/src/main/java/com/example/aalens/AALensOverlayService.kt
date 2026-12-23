@@ -24,8 +24,10 @@ import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.DisplayMetrics
 import android.util.TypedValue
@@ -57,7 +59,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 
 object AALensLiveState {
@@ -78,14 +80,16 @@ object AALensLiveState {
 
 /**
  * Foreground service managing:
- * 1. Persistent interactive notification with Turn ON / Scan Screen / Turn OFF actions.
- * 2. Draggable 3D floating AA Lens orb over the home screen and other apps.
- * 3. MediaProjection screen capture + ML Kit auto word/sentence/language + Bijoy OCR translation overlay.
+ * 1. Persistent interactive notification with Turn ON / Scan Screen / Turn OFF buttons.
+ * 2. Draggable 3D floating AA Lens orb over the home screen and any app.
+ * 3. Persistent MediaProjection + ImageReader capture pipeline + ML Kit auto word/sentence/language + Bijoy OCR overlay.
  */
 class AALensOverlayService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var captureThread: HandlerThread? = null
+    private var captureHandler: Handler? = null
 
     private lateinit var windowManager: WindowManager
     private lateinit var prefsRepo: AALensPreferencesRepository
@@ -97,14 +101,31 @@ class AALensOverlayService : Service() {
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
 
+    private val frameLock = Any()
+    private var latestFrameBitmap: Bitmap? = null
+    @Volatile
+    private var lastCachedFrameAtMs: Long = 0L
+    private val captureRequested = AtomicBoolean(false)
+    private var pendingCaptureCallback: ((Bitmap?) -> Unit)? = null
+    private var captureTimeoutRunnable: Runnable? = null
+
     private var floatingOrbView: View? = null
+    private var scanningBannerView: View? = null
     private var overlayResultsView: View? = null
-    private var orbParams: WindowManager.LayoutParams? = null
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
             mainHandler.post {
                 turnOffLiveOverlay(postStandby = true)
+            }
+        }
+
+        override fun onCapturedContentResize(width: Int, height: Int) {
+            mainHandler.post {
+                val safeW = width.coerceAtLeast(1)
+                val safeH = height.coerceAtLeast(1)
+                val projection = mediaProjection ?: return@post
+                resizeOrRebuildVirtualDisplay(projection, safeW, safeH)
             }
         }
     }
@@ -116,6 +137,10 @@ class AALensOverlayService : Service() {
         translatorManager = OfflineTranslatorManager()
         ocrEngine = ScreenOcrEngine(applicationContext, translatorManager)
         ttsManager = TtsManager(applicationContext)
+        captureThread = HandlerThread("AALensCaptureThread").apply {
+            start()
+            captureHandler = Handler(looper)
+        }
         createNotificationChannel(this)
     }
 
@@ -160,36 +185,175 @@ class AALensOverlayService : Service() {
     }
 
     private fun startForegroundProjection(resultCode: Int, resultData: Intent) {
-        val activeNotif = buildActiveNotification(this)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                activeNotif,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+        try {
+            val activeNotif = buildActiveNotification(this)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    activeNotif,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, activeNotif)
+            }
+
+            val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            releaseCaptureResources()
+            runCatching {
+                mediaProjection?.unregisterCallback(projectionCallback)
+                mediaProjection?.stop()
+            }
+
+            val projection = mgr.getMediaProjection(resultCode, resultData)?.apply {
+                registerCallback(projectionCallback, mainHandler)
+            }
+            mediaProjection = projection
+
+            if (projection != null) {
+                val (w, h) = getScreenBounds()
+                rebuildVirtualDisplay(projection, w, h)
+                AALensLiveState.setLiveActive(true)
+                if (Settings.canDrawOverlays(this)) {
+                    showFloatingOrb()
+                }
+                Toast.makeText(this, "AA Lens ON! Tap the floating lens orb or notification 'Scan Screen'.", Toast.LENGTH_SHORT).show()
+            } else {
+                turnOffLiveOverlay(postStandby = true)
+            }
+        } catch (_: Exception) {
+            Toast.makeText(this, "Could not start screen capture permission.", Toast.LENGTH_SHORT).show()
+            turnOffLiveOverlay(postStandby = true)
+        }
+    }
+
+    private fun resizeOrRebuildVirtualDisplay(projection: MediaProjection, width: Int, height: Int) {
+        val currentVd = virtualDisplay
+        if (currentVd == null) {
+            rebuildVirtualDisplay(projection, width, height)
+            return
+        }
+        val oldReader = imageReader
+        if (oldReader != null && oldReader.width == width && oldReader.height == height) {
+            return
+        }
+        try {
+            val newReader = createConfiguredImageReader(width, height)
+            val densityDpi = resources.displayMetrics.densityDpi
+            currentVd.resize(width, height, densityDpi)
+            currentVd.surface = newReader.surface
+            imageReader = newReader
+            runCatching { oldReader?.setOnImageAvailableListener(null, null) }
+            runCatching { oldReader?.close() }
+        } catch (_: Exception) {
+            rebuildVirtualDisplay(projection, width, height)
+        }
+    }
+
+    private fun createConfiguredImageReader(width: Int, height: Int): ImageReader {
+        lastCachedFrameAtMs = 0L
+        return ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2).also { reader ->
+            reader.setOnImageAvailableListener({ r ->
+                val image = runCatching { r.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
+                val now = SystemClock.elapsedRealtime()
+                val needsImmediateCapture = captureRequested.compareAndSet(true, false)
+                val cacheStale = (now - lastCachedFrameAtMs) >= 400L
+
+                if (!needsImmediateCapture && !cacheStale) {
+                    image.close()
+                    return@setOnImageAvailableListener
+                }
+
+                val bmp = try {
+                    val plane = image.planes[0]
+                    val buffer = plane.buffer
+                    val pixelStride = plane.pixelStride.coerceAtLeast(1)
+                    val rowStride = plane.rowStride
+                    val imgW = image.width.coerceAtLeast(1)
+                    val imgH = image.height.coerceAtLeast(1)
+                    val rowPadding = (rowStride - pixelStride * imgW).coerceAtLeast(0)
+                    val fullWidth = imgW + rowPadding / pixelStride
+                    val rawBitmap = Bitmap.createBitmap(fullWidth, imgH, Bitmap.Config.ARGB_8888)
+                    rawBitmap.copyPixelsFromBuffer(buffer)
+                    val cropW = minOf(width, rawBitmap.width).coerceAtLeast(1)
+                    val cropH = minOf(height, rawBitmap.height).coerceAtLeast(1)
+                    if (fullWidth != cropW || imgH != cropH) {
+                        Bitmap.createBitmap(rawBitmap, 0, 0, cropW, cropH).also {
+                            rawBitmap.recycle()
+                        }
+                    } else {
+                        rawBitmap
+                    }
+                } catch (_: Throwable) {
+                    null
+                } finally {
+                    image.close()
+                }
+
+                if (bmp != null) {
+                    val copyForLatest = runCatching { bmp.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
+                    if (copyForLatest != null) {
+                        synchronized(frameLock) {
+                            latestFrameBitmap?.recycle()
+                            latestFrameBitmap = copyForLatest
+                            lastCachedFrameAtMs = now
+                        }
+                    }
+
+                    if (needsImmediateCapture) {
+                        mainHandler.post {
+                            captureTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+                            captureTimeoutRunnable = null
+                            val cb = pendingCaptureCallback
+                            pendingCaptureCallback = null
+                            cb?.invoke(bmp) ?: bmp.recycle()
+                        }
+                    } else {
+                        bmp.recycle()
+                    }
+                } else if (needsImmediateCapture) {
+                    // Re-arm so the timeout fallback can supply latestFrameBitmap if decode failed
+                    captureRequested.set(true)
+                }
+            }, captureHandler)
+        }
+    }
+
+    private fun rebuildVirtualDisplay(projection: MediaProjection, width: Int, height: Int) {
+        releaseCaptureResources()
+        val densityDpi = resources.displayMetrics.densityDpi
+
+        try {
+            val reader = createConfiguredImageReader(width, height)
+            imageReader = reader
+            virtualDisplay = projection.createVirtualDisplay(
+                "AALensScreenCapture",
+                width,
+                height,
+                densityDpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                reader.surface,
+                null,
+                captureHandler
             )
-        } else {
-            startForeground(NOTIFICATION_ID, activeNotif)
+        } catch (_: Exception) {
+            releaseCaptureResources()
         }
-
-        val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        mediaProjection?.unregisterCallback(projectionCallback)
-        mediaProjection?.stop()
-
-        mediaProjection = mgr.getMediaProjection(resultCode, resultData)?.apply {
-            registerCallback(projectionCallback, mainHandler)
-        }
-
-        AALensLiveState.setLiveActive(true)
-        if (Settings.canDrawOverlays(this)) {
-            showFloatingOrb()
-        }
-        Toast.makeText(this, "AA Lens active! Tap the floating orb or notification 'Scan Screen'.", Toast.LENGTH_SHORT).show()
     }
 
     private fun turnOffLiveOverlay(postStandby: Boolean) {
+        captureRequested.set(false)
+        captureTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        captureTimeoutRunnable = null
+        pendingCaptureCallback = null
+
+        hideScanningBanner()
         removeResultsOverlay()
         removeFloatingOrb()
         releaseCaptureResources()
+        synchronized(frameLock) {
+            latestFrameBitmap?.recycle()
+            latestFrameBitmap = null
+        }
         runCatching {
             mediaProjection?.unregisterCallback(projectionCallback)
             mediaProjection?.stop()
@@ -217,17 +381,17 @@ class AALensOverlayService : Service() {
     private fun showFloatingOrb() {
         if (floatingOrbView != null || !Settings.canDrawOverlays(this)) return
 
-        val orbSizePx = dpToPx(56)
+        val orbSizePx = dpToPx(58)
         val container = FrameLayout(this).apply {
             val bg = GradientDrawable(
                 GradientDrawable.Orientation.TL_BR,
                 intArrayOf(Color.parseColor("#22D3EE"), Color.parseColor("#4F46E5"))
             ).apply {
                 shape = GradientDrawable.OVAL
-                setStroke(dpToPx(2), Color.argb(180, 255, 255, 255))
+                setStroke(dpToPx(2), Color.argb(210, 255, 255, 255))
             }
             background = bg
-            elevation = dpToPx(10).toFloat()
+            elevation = dpToPx(12).toFloat()
 
             val icon = ImageView(context).apply {
                 setImageResource(android.R.drawable.ic_menu_search)
@@ -239,22 +403,15 @@ class AALensOverlayService : Service() {
         }
 
         val (screenW, screenH) = getScreenBounds()
-        val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-        } else {
-            @Suppress("DEPRECATION")
-            WindowManager.LayoutParams.TYPE_PHONE
-        }
-
         val params = WindowManager.LayoutParams(
             orbSizePx,
             orbSizePx,
-            overlayType,
+            overlayWindowType(),
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = screenW - orbSizePx - dpToPx(16)
+            x = screenW - orbSizePx - dpToPx(14)
             y = screenH / 3
         }
 
@@ -289,7 +446,6 @@ class AALensOverlayService : Service() {
                     if (isClick) {
                         captureAndTranslateCurrentScreen()
                     } else {
-                        // Snap to nearest horizontal screen edge
                         params.x = if (params.x + orbSizePx / 2 < screenW / 2) {
                             dpToPx(12)
                         } else {
@@ -303,7 +459,6 @@ class AALensOverlayService : Service() {
             }
         }
 
-        orbParams = params
         floatingOrbView = container
         runCatching { windowManager.addView(container, params) }
     }
@@ -313,6 +468,42 @@ class AALensOverlayService : Service() {
             runCatching { windowManager.removeView(view) }
         }
         floatingOrbView = null
+    }
+
+    private fun showScanningBanner() {
+        if (scanningBannerView != null || !Settings.canDrawOverlays(this)) return
+        val banner = TextView(this).apply {
+            text = "AA Lens • Auto-detecting & translating..."
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(dpToPx(16), dpToPx(10), dpToPx(16), dpToPx(10))
+            background = GradientDrawable().apply {
+                setColor(Color.argb(235, 15, 23, 42))
+                cornerRadius = dpToPx(24).toFloat()
+                setStroke(dpToPx(1), Color.parseColor("#22D3EE"))
+            }
+            elevation = dpToPx(10).toFloat()
+        }
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            overlayWindowType(),
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            y = dpToPx(44)
+        }
+        scanningBannerView = banner
+        runCatching { windowManager.addView(banner, params) }
+    }
+
+    private fun hideScanningBanner() {
+        scanningBannerView?.let { view ->
+            runCatching { windowManager.removeView(view) }
+        }
+        scanningBannerView = null
     }
 
     private fun removeResultsOverlay() {
@@ -333,23 +524,28 @@ class AALensOverlayService : Service() {
         }
         if (AALensLiveState.isScanning.value) return
 
+        if (virtualDisplay == null || imageReader == null) {
+            val (w, h) = getScreenBounds()
+            rebuildVirtualDisplay(projection, w, h)
+        }
+
         AALensLiveState.setScanning(true)
         removeResultsOverlay()
         floatingOrbView?.visibility = View.GONE
 
-        // Wait briefly so the orb/overlay disappear cleanly from the display buffer
-        mainHandler.postDelayed({
-            grabSingleScreenFrame(projection) { bitmap ->
-                floatingOrbView?.visibility = View.VISIBLE
-                if (bitmap == null) {
-                    AALensLiveState.setScanning(false)
-                    Toast.makeText(this, "Could not capture screen frame. Try again.", Toast.LENGTH_SHORT).show()
-                    return@grabSingleScreenFrame
-                }
+        requestNextOrLatestFrame { bitmap ->
+            floatingOrbView?.visibility = View.VISIBLE
+            if (bitmap == null) {
+                AALensLiveState.setScanning(false)
+                Toast.makeText(this, "Could not capture screen frame. Try again.", Toast.LENGTH_SHORT).show()
+                return@requestNextOrLatestFrame
+            }
 
-                serviceScope.launch {
-                    val prefs = prefsRepo.preferencesFlow.first()
-                    val result = ocrEngine.scanBitmapAndTranslate(
+            showScanningBanner()
+            serviceScope.launch {
+                val prefs = prefsRepo.preferencesFlow.first()
+                val result = try {
+                    ocrEngine.scanBitmapAndTranslate(
                         bitmap = bitmap,
                         sourceCode = prefs.sourceLangCode,
                         targetCode = prefs.targetLangCode,
@@ -357,90 +553,58 @@ class AALensOverlayService : Service() {
                         offlineOnly = prefs.offlineOnlyMode,
                         autoDetectSourceLanguage = true
                     )
-                    bitmap.recycle()
-                    AALensLiveState.setScanning(false)
+                } finally {
+                    if (!bitmap.isRecycled) bitmap.recycle()
+                }
+                hideScanningBanner()
+                AALensLiveState.setScanning(false)
 
-                    result.onSuccess { scanResult ->
-                        if (scanResult.blocks.isEmpty()) {
-                            Toast.makeText(
-                                this@AALensOverlayService,
-                                "No words or sentences detected on screen.",
-                                Toast.LENGTH_SHORT
-                            ).show()
-                        } else {
-                            showTranslatedOverlayCards(scanResult, prefs.targetLangCode)
-                        }
-                    }.onFailure { err ->
+                result.onSuccess { scanResult ->
+                    if (scanResult.blocks.isEmpty()) {
                         Toast.makeText(
                             this@AALensOverlayService,
-                            err.localizedMessage ?: "Screen translation failed.",
+                            "No words or sentences detected on this screen.",
                             Toast.LENGTH_SHORT
                         ).show()
+                    } else {
+                        showTranslatedOverlayCards(scanResult, prefs.targetLangCode)
                     }
+                }.onFailure { err ->
+                    Toast.makeText(
+                        this@AALensOverlayService,
+                        err.localizedMessage ?: "Screen translation failed.",
+                        Toast.LENGTH_SHORT
+                    ).show()
                 }
             }
-        }, 160L)
+        }
     }
 
-    private fun grabSingleScreenFrame(projection: MediaProjection, onBitmapReady: (Bitmap?) -> Unit) {
-        releaseCaptureResources()
-        val (width, height) = getScreenBounds()
-        val densityDpi = resources.displayMetrics.densityDpi
+    private fun requestNextOrLatestFrame(onBitmapReady: (Bitmap?) -> Unit) {
+        pendingCaptureCallback = onBitmapReady
+        captureRequested.set(true)
 
-        try {
-            val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
-            imageReader = reader
-            virtualDisplay = projection.createVirtualDisplay(
-                "AALensScreenCapture",
-                width,
-                height,
-                densityDpi,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                reader.surface,
-                null,
-                mainHandler
-            )
-
-            mainHandler.postDelayed({
-                val image = runCatching { reader.acquireLatestImage() }.getOrNull()
-                if (image == null) {
-                    releaseCaptureResources()
-                    onBitmapReady(null)
-                    return@postDelayed
+        val timeout = Runnable {
+            if (captureRequested.compareAndSet(true, false)) {
+                val fallback = synchronized(frameLock) {
+                    latestFrameBitmap?.let { bmp ->
+                        if (!bmp.isRecycled) bmp.copy(Bitmap.Config.ARGB_8888, false) else null
+                    }
                 }
-
-                val bitmap = try {
-                    val plane = image.planes[0]
-                    val buffer = plane.buffer
-                    val pixelStride = plane.pixelStride
-                    val rowStride = plane.rowStride
-                    val rowPadding = rowStride - pixelStride * width
-                    val rawBitmap = Bitmap.createBitmap(
-                        width + rowPadding / pixelStride,
-                        height,
-                        Bitmap.Config.ARGB_8888
-                    )
-                    rawBitmap.copyPixelsFromBuffer(buffer)
-                    val cropped = Bitmap.createBitmap(rawBitmap, 0, 0, width, height)
-                    if (cropped != rawBitmap) rawBitmap.recycle()
-                    cropped
-                } catch (_: Exception) {
-                    null
-                } finally {
-                    image.close()
-                    releaseCaptureResources()
-                }
-                onBitmapReady(bitmap)
-            }, 220L)
-        } catch (_: Exception) {
-            releaseCaptureResources()
-            onBitmapReady(null)
+                val cb = pendingCaptureCallback
+                pendingCaptureCallback = null
+                cb?.invoke(fallback) ?: fallback?.recycle()
+            }
         }
+        captureTimeoutRunnable = timeout
+        // Wait briefly for SurfaceFlinger to push a fresh frame without the orb; if static screen, use cached frame
+        mainHandler.postDelayed(timeout, 320L)
     }
 
     private fun releaseCaptureResources() {
         runCatching { virtualDisplay?.release() }
         virtualDisplay = null
+        runCatching { imageReader?.setOnImageAvailableListener(null, null) }
         runCatching { imageReader?.close() }
         imageReader = null
     }
@@ -459,7 +623,6 @@ class AALensOverlayService : Service() {
             setOnClickListener { removeResultsOverlay() }
         }
 
-        // Top floating 3D control bar
         val controlBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -513,7 +676,6 @@ class AALensOverlayService : Service() {
         }
         root.addView(controlBar, barParams)
 
-        // Render translated 3D overlay cards directly over detected screen blocks
         scanResult.blocks.forEach { block ->
             val card = buildOverlayBlockCard(block, targetLangCode, bengaliTypeface)
             val leftPx = (block.normalizedBounds.left * screenW).toInt().coerceIn(dpToPx(6), screenW - dpToPx(120))
@@ -531,20 +693,17 @@ class AALensOverlayService : Service() {
             root.addView(card, cardParams)
         }
 
-        val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-        } else {
-            @Suppress("DEPRECATION")
-            WindowManager.LayoutParams.TYPE_PHONE
-        }
-
         val overlayParams = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
-            overlayType,
-            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            overlayWindowType(),
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
-        )
+        ).apply {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
 
         overlayResultsView = root
         runCatching { windowManager.addView(root, overlayParams) }
@@ -601,6 +760,15 @@ class AALensOverlayService : Service() {
         }
     }
 
+    private fun overlayWindowType(): Int {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
+    }
+
     private fun getScreenBounds(): Pair<Int, Int> {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val bounds = windowManager.maximumWindowMetrics.bounds
@@ -625,13 +793,21 @@ class AALensOverlayService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        captureTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        hideScanningBanner()
         removeResultsOverlay()
         removeFloatingOrb()
         releaseCaptureResources()
+        synchronized(frameLock) {
+            latestFrameBitmap?.recycle()
+            latestFrameBitmap = null
+        }
         runCatching {
             mediaProjection?.unregisterCallback(projectionCallback)
             mediaProjection?.stop()
         }
+        captureThread?.quitSafely()
+        captureThread = null
         ttsManager.release()
         serviceScope.cancel()
     }
@@ -707,10 +883,13 @@ class AALensOverlayService : Service() {
                 Intent(context, MainActivity::class.java),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
-            val scanIntent = PendingIntent.getService(
+            // Use ScanTriggerActivity so Android automatically collapses the notification shade before capture
+            val scanIntent = PendingIntent.getActivity(
                 context,
                 3,
-                Intent(context, AALensOverlayService::class.java).apply { action = ACTION_SCAN_SCREEN },
+                Intent(context, ScanTriggerActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                },
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
             val turnOffIntent = PendingIntent.getService(
