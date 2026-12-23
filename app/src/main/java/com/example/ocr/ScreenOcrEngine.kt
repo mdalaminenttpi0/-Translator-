@@ -12,6 +12,7 @@ import com.google.mlkit.nl.languageid.LanguageIdentification
 import com.google.mlkit.nl.translate.TranslateLanguage
 import com.google.mlkit.nl.translate.Translator
 import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.devanagari.DevanagariTextRecognizerOptions
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
@@ -20,6 +21,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
@@ -58,8 +60,8 @@ private data class CandidateOcrBlock(
 
 /**
  * Hybrid On-Device Screen & Photo OCR engine:
- * - ML Kit Latin/Devanagari OCR for English, Latin & Bijoy ANSI
- * - Offline Tesseract Bengali LSTM OCR for Unicode Bangla (অ আ ক খ)
+ * - ML Kit Latin/Devanagari OCR with tight line-group splitting & blurry-text rescue pass
+ * - Offline Tesseract Bengali LSTM OCR for Unicode Bangla (অ আ ক খ) with adaptive deblurring
  * - Smart overlap fusion, noise filtering, area cropping, & pooled Bangla <-> English translation.
  */
 class ScreenOcrEngine(
@@ -90,7 +92,7 @@ class ScreenOcrEngine(
     ): Result<ScreenScanResult> = withContext(Dispatchers.IO) {
         var decodedBitmap: Bitmap? = null
         try {
-            decodedBitmap = decodeSampledBitmap(imageUri, maxDimension = 1440)
+            decodedBitmap = decodeSampledBitmap(imageUri, maxDimension = 1600)
             val bitmap = decodedBitmap
             if (bitmap != null) {
                 val inputImage = InputImage.fromBitmap(bitmap, 0)
@@ -104,7 +106,8 @@ class ScreenOcrEngine(
                     autoDecodeBijoy = autoDecodeBijoy,
                     offlineOnly = offlineOnly,
                     autoDetectSourceLanguage = autoDetectSourceLanguage,
-                    scanMode = ScreenScanMode.AUTO
+                    scanMode = ScreenScanMode.AUTO,
+                    isAreaCrop = false
                 )
             } else {
                 val inputImage = InputImage.fromFilePath(context, imageUri)
@@ -118,14 +121,16 @@ class ScreenOcrEngine(
                     autoDecodeBijoy = autoDecodeBijoy,
                     offlineOnly = offlineOnly,
                     autoDetectSourceLanguage = autoDetectSourceLanguage,
-                    scanMode = ScreenScanMode.AUTO
+                    scanMode = ScreenScanMode.AUTO,
+                    isAreaCrop = false
                 )
             }
         } catch (e: Exception) {
             Result.failure(e)
         } finally {
-            if (decodedBitmap != null && !decodedBitmap.isRecycled) {
-                decodedBitmap.recycle()
+            val toRecycle = decodedBitmap
+            if (toRecycle != null && !toRecycle.isRecycled) {
+                toRecycle.recycle()
             }
         }
     }
@@ -144,11 +149,11 @@ class ScreenOcrEngine(
         try {
             val fullW = bitmap.width.coerceAtLeast(1)
             val fullH = bitmap.height.coerceAtLeast(1)
-
-            val targetBitmap = if (cropNormalizedRect != null &&
+            val isCrop = cropNormalizedRect != null &&
                 cropNormalizedRect.width() > 0.03f &&
                 cropNormalizedRect.height() > 0.03f
-            ) {
+
+            val targetBitmap = if (isCrop && cropNormalizedRect != null) {
                 val left = (cropNormalizedRect.left.coerceIn(0f, 0.95f) * fullW).toInt()
                 val top = (cropNormalizedRect.top.coerceIn(0f, 0.95f) * fullH).toInt()
                 val cropW = (cropNormalizedRect.width() * fullW).toInt().coerceIn(8, fullW - left)
@@ -169,11 +174,12 @@ class ScreenOcrEngine(
                 autoDecodeBijoy = autoDecodeBijoy,
                 offlineOnly = offlineOnly,
                 autoDetectSourceLanguage = autoDetectSourceLanguage,
-                scanMode = scanMode
+                scanMode = scanMode,
+                isAreaCrop = isCrop
             )
 
             // Remap cropped normalized coordinates back onto full-screen coordinates
-            if (cropNormalizedRect != null && croppedBitmap != null) {
+            if (isCrop && cropNormalizedRect != null && croppedBitmap != null) {
                 rawResult.map { res ->
                     val mappedBlocks = res.blocks.map { blk ->
                         val remapped = RectF(
@@ -209,18 +215,24 @@ class ScreenOcrEngine(
         autoDecodeBijoy: Boolean,
         offlineOnly: Boolean,
         autoDetectSourceLanguage: Boolean,
-        scanMode: ScreenScanMode
+        scanMode: ScreenScanMode,
+        isAreaCrop: Boolean
     ): Result<ScreenScanResult> = coroutineScope {
+        val recognizer = if (fallbackSourceCode == TranslateLanguage.HINDI) {
+            devanagariRecognizer
+        } else {
+            latinRecognizer
+        }
+
         val mlKitDeferred = async {
-            if (fallbackSourceCode == TranslateLanguage.HINDI) {
-                devanagariRecognizer.process(inputImage).await()
-            } else {
-                latinRecognizer.process(inputImage).await()
-            }
+            recognizer.process(inputImage).await()
         }
         val bengaliDeferred = async {
             if (bitmap != null && scanMode != ScreenScanMode.EN_TO_BN) {
-                bengaliOcrEngine.recognizeBengaliBlocks(bitmap)
+                bengaliOcrEngine.recognizeBengaliBlocks(
+                    sourceBitmap = bitmap,
+                    aggressiveBlurRescue = isAreaCrop
+                )
             } else {
                 emptyList()
             }
@@ -228,6 +240,39 @@ class ScreenOcrEngine(
 
         val visionText = mlKitDeferred.await()
         val bengaliBlocks = bengaliDeferred.await()
+
+        val initialMlCandidates = extractTightMlKitCandidates(visionText, imgW, imgH)
+
+        // Blurry / faint / low-contrast rescue pass for ML Kit Latin when primary recognition is sparse
+        val rescuedMlCandidates = if (bitmap != null &&
+            (initialMlCandidates.size <= 1 || (isAreaCrop && initialMlCandidates.size <= 3)) &&
+            scanMode != ScreenScanMode.BN_TO_EN
+        ) {
+            val enhancedBmp = OcrImageEnhancer.enhanceForBlurryText(
+                src = bitmap,
+                minWidthForSharpness = 1280,
+                maxDimension = 1800,
+                sharpenStrength = 1.7f,
+                contrastStretch = true,
+                invertIfDark = true
+            )
+            try {
+                val enhW = enhancedBmp.width.coerceAtLeast(1)
+                val enhH = enhancedBmp.height.coerceAtLeast(1)
+                val enhancedVision = recognizer.process(InputImage.fromBitmap(enhancedBmp, 0)).await()
+                extractTightMlKitCandidates(enhancedVision, enhW, enhH)
+            } catch (_: Exception) {
+                emptyList()
+            } finally {
+                if (enhancedBmp !== bitmap && !enhancedBmp.isRecycled) {
+                    enhancedBmp.recycle()
+                }
+            }
+        } else {
+            emptyList()
+        }
+
+        val mergedMlCandidates = mergeMlKitCandidates(initialMlCandidates, rescuedMlCandidates)
 
         val candidates = mutableListOf<CandidateOcrBlock>()
 
@@ -245,34 +290,13 @@ class ScreenOcrEngine(
         }
 
         // 2. Add ML Kit Latin/Bijoy blocks that do not overlap Bengali-script boxes
-        visionText.textBlocks.forEach { mlBlock ->
-            val raw = mlBlock.text.trim()
-            if (raw.isNotEmpty() && !isOverlayNoise(raw)) {
-                val box = mlBlock.boundingBox
-                val normRect = if (box != null) {
-                    RectF(
-                        (box.left.toFloat() / imgW).coerceIn(0f, 1f),
-                        (box.top.toFloat() / imgH).coerceIn(0f, 1f),
-                        (box.right.toFloat() / imgW).coerceIn(0f, 1f),
-                        (box.bottom.toFloat() / imgH).coerceIn(0f, 1f)
-                    )
-                } else {
-                    RectF(0.05f, 0.05f, 0.95f, 0.25f)
-                }
-
-                val overlapsBengali = bengaliBlocks.any { bBlock ->
-                    overlapRatio(normRect, bBlock.normalizedBounds) > 0.35f
-                }
-
-                if (!overlapsBengali || BijoyConverter.isLikelyBijoyAnsi(raw)) {
-                    candidates.add(
-                        CandidateOcrBlock(
-                            text = raw,
-                            normalizedBounds = normRect,
-                            isBengaliScript = false
-                        )
-                    )
-                }
+        mergedMlCandidates.forEach { mlCand ->
+            val raw = mlCand.text
+            val overlapsBengali = bengaliBlocks.any { bBlock ->
+                overlapRatio(mlCand.normalizedBounds, bBlock.normalizedBounds) > 0.35f
+            }
+            if (!overlapsBengali || BijoyConverter.isLikelyBijoyAnsi(raw)) {
+                candidates.add(mlCand)
             }
         }
 
@@ -292,7 +316,7 @@ class ScreenOcrEngine(
 
         val sortedCandidates = candidates
             .sortedWith(compareBy({ it.normalizedBounds.top }, { it.normalizedBounds.left }))
-            .take(24)
+            .take(36)
 
         val blocks = mutableListOf<ScreenTextBlock>()
         var anyBijoy = false
@@ -429,6 +453,104 @@ class ScreenOcrEngine(
         )
     }
 
+    /**
+     * Splits overly loose ML Kit TextBlocks into tightly bounded cohesive line groups
+     * so AR cards align directly on each exact UI label, heading, or paragraph.
+     */
+    private fun extractTightMlKitCandidates(
+        visionText: Text,
+        imgW: Int,
+        imgH: Int
+    ): List<CandidateOcrBlock> {
+        val result = mutableListOf<CandidateOcrBlock>()
+        visionText.textBlocks.forEach { mlBlock ->
+            val lines = mlBlock.lines
+            if (lines.isEmpty()) {
+                val raw = mlBlock.text.trim()
+                if (raw.isNotEmpty() && !isOverlayNoise(raw)) {
+                    val box = mlBlock.boundingBox
+                    val normRect = if (box != null) {
+                        RectF(
+                            (box.left.toFloat() / imgW).coerceIn(0f, 1f),
+                            (box.top.toFloat() / imgH).coerceIn(0f, 1f),
+                            (box.right.toFloat() / imgW).coerceIn(0f, 1f),
+                            (box.bottom.toFloat() / imgH).coerceIn(0f, 1f)
+                        )
+                    } else {
+                        RectF(0.05f, 0.05f, 0.95f, 0.25f)
+                    }
+                    result.add(CandidateOcrBlock(raw, normRect, isBengaliScript = false))
+                }
+                return@forEach
+            }
+
+            // Group cohesive lines inside the block that share alignment and tight vertical spacing
+            val groups = mutableListOf<Pair<StringBuilder, RectF>>()
+            lines.forEach { line ->
+                val lineText = line.text.trim()
+                val box = line.boundingBox
+                if (lineText.isEmpty() || box == null) return@forEach
+
+                val norm = RectF(
+                    (box.left.toFloat() / imgW).coerceIn(0f, 1f),
+                    (box.top.toFloat() / imgH).coerceIn(0f, 1f),
+                    (box.right.toFloat() / imgW).coerceIn(0f, 1f),
+                    (box.bottom.toFloat() / imgH).coerceIn(0f, 1f)
+                )
+
+                val prev = groups.lastOrNull()
+                if (prev != null && canMergeTightLine(prev.second, norm)) {
+                    prev.first.append(' ').append(lineText)
+                    prev.second.set(
+                        min(prev.second.left, norm.left),
+                        min(prev.second.top, norm.top),
+                        max(prev.second.right, norm.right),
+                        max(prev.second.bottom, norm.bottom)
+                    )
+                } else {
+                    groups.add(StringBuilder(lineText) to norm)
+                }
+            }
+
+            groups.forEach { (sb, rect) ->
+                val clean = sb.toString().trim()
+                if (clean.isNotEmpty() && !isOverlayNoise(clean)) {
+                    result.add(CandidateOcrBlock(clean, rect, isBengaliScript = false))
+                }
+            }
+        }
+        return result
+    }
+
+    private fun canMergeTightLine(a: RectF, b: RectF): Boolean {
+        val gapY = b.top - a.bottom
+        val maxH = max(a.height(), b.height()).coerceAtLeast(0.008f)
+        val minH = min(a.height(), b.height()).coerceAtLeast(0.004f)
+        if (gapY < -minH * 0.35f || gapY > maxH * 0.72f) return false
+        if (maxH / minH > 1.45f) return false
+        val horizOverlap = min(a.right, b.right) > max(a.left, b.left)
+        val aligned = abs(a.left - b.left) < 0.10f || abs(a.centerX() - b.centerX()) < 0.12f
+        return horizOverlap && aligned
+    }
+
+    private fun mergeMlKitCandidates(
+        primary: List<CandidateOcrBlock>,
+        rescue: List<CandidateOcrBlock>
+    ): List<CandidateOcrBlock> {
+        if (primary.isEmpty()) return rescue
+        if (rescue.isEmpty()) return primary
+        val merged = primary.toMutableList()
+        rescue.forEach { cand ->
+            val overlapsExisting = merged.any { existing ->
+                overlapRatio(existing.normalizedBounds, cand.normalizedBounds) > 0.38f
+            }
+            if (!overlapsExisting) {
+                merged.add(cand)
+            }
+        }
+        return merged
+    }
+
     private fun overlapRatio(a: RectF, b: RectF): Float {
         val left = max(a.left, b.left)
         val top = max(a.top, b.top)
@@ -446,6 +568,7 @@ class ScreenOcrEngine(
         if (trimmed.length <= 1) return true
         if (trimmed.equals("AA Lens", ignoreCase = true)) return true
         if (trimmed.startsWith("AA Lens •", ignoreCase = true)) return true
+        if (trimmed.equals("Hold any box for original", ignoreCase = true)) return true
         // Skip pure status-bar clock or battery percentage
         if (trimmed.matches(Regex("^\\d{1,2}:\\d{2}(\\s?[APap][Mm])?$"))) return true
         if (trimmed.matches(Regex("^\\d{1,3}%$"))) return true

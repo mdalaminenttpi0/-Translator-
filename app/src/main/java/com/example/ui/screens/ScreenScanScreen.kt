@@ -16,6 +16,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -60,6 +61,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -409,45 +411,89 @@ fun ScreenScanScreen(
                         }
 
                         if (!uiState.isScanning && uiState.showArOverlay && scanResult != null) {
+                            var holdingBlockId by remember(scanResult) { mutableStateOf<Int?>(null) }
                             scanResult.blocks.forEach { block ->
                                 val isSelected = uiState.selectedBlockId == block.id
+                                val isHolding = holdingBlockId == block.id
                                 val useBijoyOnly = preferences.bijoyOnlyOutput && !block.translatedBijoyText.isNullOrBlank()
-                                val displayBlockText = if (useBijoyOnly) block.translatedBijoyText!! else block.translatedText
-                                val leftPx = (block.normalizedBounds.left * boxWidthPx).roundToInt()
-                                val topPx = (block.normalizedBounds.top * boxHeightPx).roundToInt()
-                                val widthDp = ((block.normalizedBounds.width() * maxWidth.value).coerceAtLeast(72f)).dp
+                                val displayBlockText = if (isHolding) {
+                                    block.unicodeSourceText
+                                } else if (useBijoyOnly) {
+                                    block.translatedBijoyText!!
+                                } else {
+                                    block.translatedText
+                                }
+                                val outIsBn = block.translatedBijoyText != null || (targetLang.code == "bn" && block.detectedSourceLang != "bn")
+                                val showBengaliFont = if (isHolding) {
+                                    block.detectedSourceLang == "bn"
+                                } else {
+                                    !useBijoyOnly && outIsBn
+                                }
+
+                                val leftPx = (block.normalizedBounds.left * boxWidthPx).roundToInt().coerceAtLeast(2)
+                                val topPx = (block.normalizedBounds.top * boxHeightPx).roundToInt().coerceAtLeast(2)
+                                val widthDp = ((block.normalizedBounds.width() * maxWidth.value) + 8f).coerceIn(48f, maxWidth.value - 8f).dp
+                                val heightDp = ((block.normalizedBounds.height() * maxHeight.value) + 4f).coerceAtLeast(22f).dp
 
                                 Surface(
                                     modifier = Modifier
-                                        .offset { IntOffset(leftPx.coerceAtLeast(4), topPx.coerceAtLeast(4)) }
-                                        .widthIn(min = 72.dp, max = widthDp.coerceAtLeast(160.dp))
-                                        .clickable { onSelectBlock(block.id) },
-                                    shape = RoundedCornerShape(10.dp),
-                                    color = if (isSelected) {
-                                        MaterialTheme.colorScheme.primary.copy(alpha = 0.92f)
-                                    } else {
-                                        Color(0xFF0F172A).copy(alpha = 0.84f)
+                                        .offset { IntOffset(leftPx, topPx) }
+                                        .widthIn(min = 48.dp, max = widthDp)
+                                        .padding(end = 2.dp)
+                                        .pointerInput(block.id) {
+                                            detectTapGestures(
+                                                onPress = {
+                                                    holdingBlockId = block.id
+                                                    tryAwaitRelease()
+                                                    holdingBlockId = null
+                                                },
+                                                onTap = { onSelectBlock(block.id) }
+                                            )
+                                        },
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = when {
+                                        isHolding -> Color(0xFF1E1B4B).copy(alpha = 0.96f)
+                                        isSelected -> MaterialTheme.colorScheme.primary.copy(alpha = 0.94f)
+                                        else -> Color(0xFF0D142A).copy(alpha = 0.90f)
                                     },
                                     border = BorderStroke(
-                                        1.dp,
-                                        if (isSelected) Color.White else MaterialTheme.colorScheme.secondary.copy(alpha = 0.7f)
+                                        if (isHolding) 1.5.dp else 1.dp,
+                                        when {
+                                            isHolding -> Color(0xFFFBBF24)
+                                            isSelected -> Color.White
+                                            else -> MaterialTheme.colorScheme.secondary.copy(alpha = 0.75f)
+                                        }
                                     ),
-                                    shadowElevation = 6.dp
+                                    shadowElevation = if (isHolding) 10.dp else 5.dp
                                 ) {
-                                    Text(
-                                        text = displayBlockText,
-                                        style = MaterialTheme.typography.labelMedium.copy(
-                                            fontFamily = if (!useBijoyOnly && targetLang.code == "bn") {
-                                                HindSiliguriFontFamily
-                                            } else {
-                                                MaterialTheme.typography.labelMedium.fontFamily
-                                            }
-                                        ),
-                                        color = Color.White,
-                                        maxLines = 3,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                                    )
+                                    Column(
+                                        modifier = Modifier
+                                            .widthIn(min = 48.dp, max = widthDp)
+                                            .padding(horizontal = 6.dp, vertical = 3.dp)
+                                    ) {
+                                        if (isHolding) {
+                                            Text(
+                                                text = "ORIGINAL • ${block.detectedSourceLang.uppercase()}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = Color(0xFFFBBF24),
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                        Text(
+                                            text = displayBlockText,
+                                            style = MaterialTheme.typography.labelMedium.copy(
+                                                fontFamily = if (showBengaliFont) {
+                                                    HindSiliguriFontFamily
+                                                } else {
+                                                    MaterialTheme.typography.labelMedium.fontFamily
+                                                }
+                                            ),
+                                            color = if (isHolding) Color(0xFFFEF08A) else Color.White,
+                                            maxLines = if (isHolding) 6 else 4,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.padding(top = if (heightDp > 28.dp) 1.dp else 0.dp)
+                                        )
+                                    }
                                 }
                             }
                         }

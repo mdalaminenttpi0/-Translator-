@@ -827,6 +827,7 @@ class AALensOverlayService : Service() {
         imageReader = null
     }
 
+    @SuppressLint("ClickableViewAccessibility")
     private fun showTranslatedOverlayCards(
         scanResult: ScreenScanResult,
         targetLangCode: String,
@@ -841,7 +842,7 @@ class AALensOverlayService : Service() {
         }.getOrNull()
 
         val root = FrameLayout(this).apply {
-            setBackgroundColor(Color.argb(105, 6, 10, 26))
+            setBackgroundColor(Color.argb(85, 6, 10, 26))
             setOnClickListener { removeResultsOverlay() }
         }
 
@@ -849,14 +850,14 @@ class AALensOverlayService : Service() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             val padH = dpToPx(10)
-            val padV = dpToPx(8)
+            val padV = dpToPx(7)
             setPadding(padH, padV, padH, padV)
             background = GradientDrawable().apply {
                 setColor(Color.argb(245, 15, 23, 42))
                 cornerRadius = dpToPx(24).toFloat()
                 setStroke(dpToPx(1), Color.parseColor("#38BDF8"))
             }
-            elevation = dpToPx(12).toFloat()
+            elevation = dpToPx(14).toFloat()
         }
 
         val modeBtn = TextView(this).apply {
@@ -955,14 +956,21 @@ class AALensOverlayService : Service() {
         controlBar.addView(rescanBtn)
         controlBar.addView(closeBtn)
 
-        val barParams = FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT,
-            FrameLayout.LayoutParams.WRAP_CONTENT
-        ).apply {
-            gravity = Gravity.TOP
-            setMargins(dpToPx(10), dpToPx(38), dpToPx(10), 0)
+        val hasTopContent = !useReaderListMode && scanResult.blocks.any { it.normalizedBounds.top < 0.14f }
+        val hasBottomContent = !useReaderListMode && scanResult.blocks.any { it.normalizedBounds.bottom > 0.84f }
+        val dockAtBottom = hasTopContent && !hasBottomContent
+
+        val hintPill = TextView(this).apply {
+            text = "Hold any translation to see original • Tap to speak & copy"
+            setTextColor(Color.parseColor("#E2E8F0"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setPadding(dpToPx(12), dpToPx(4), dpToPx(12), dpToPx(4))
+            background = GradientDrawable().apply {
+                setColor(Color.argb(215, 15, 23, 42))
+                cornerRadius = dpToPx(14).toFloat()
+            }
+            elevation = dpToPx(13).toFloat()
         }
-        root.addView(controlBar, barParams)
 
         if (useReaderListMode) {
             val scrollView = ScrollView(this).apply {
@@ -985,43 +993,58 @@ class AALensOverlayService : Service() {
             scrollView.addView(listCol)
             val listParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
-                (screenH * 0.72f).toInt()
+                (screenH * 0.74f).toInt()
             ).apply {
                 gravity = Gravity.TOP
-                setMargins(dpToPx(8), dpToPx(96), dpToPx(8), dpToPx(16))
+                setMargins(dpToPx(8), dpToPx(114), dpToPx(8), dpToPx(16))
             }
             root.addView(scrollView, listParams)
         } else {
-            val minCardWidth = minOf(dpToPx(130), (screenW - dpToPx(16)).coerceAtLeast(1))
-            val minLeft = dpToPx(6)
-            val maxLeft = (screenW - minCardWidth - dpToPx(8)).coerceAtLeast(minLeft)
-            val minTop = dpToPx(96).coerceAtMost((screenH - dpToPx(40)).coerceAtLeast(0))
-            val maxTop = (screenH - dpToPx(80)).coerceAtLeast(minTop)
-
-            // Resolve vertical overlaps so floating cards never stack on top of each other
+            // Exact AR box placement directly aligned to each detected source block
             val placedBoxes = mutableListOf<RectF>()
-            val estRowHeight = dpToPx(54).toFloat()
+            val edgePad = dpToPx(4)
+            val minCardW = dpToPx(48)
+            val minCardH = dpToPx(24)
 
             scanResult.blocks.forEach { block ->
-                val card = buildOverlayBlockCard(block, targetLangCode, bijoyOnlyOutput, bengaliTypeface)
-                val leftPx = (block.normalizedBounds.left * screenW).toInt().coerceIn(minLeft, maxLeft)
-                var topPx = (block.normalizedBounds.top * screenH).toInt().coerceIn(minTop, maxTop)
-                val maxAvailWidth = (screenW - leftPx - dpToPx(8)).coerceAtLeast(minCardWidth)
-                val maxCardWidth = ((block.normalizedBounds.width() * screenW).toInt() + dpToPx(24))
-                    .coerceIn(minCardWidth, maxAvailWidth)
+                val rawLeft = (block.normalizedBounds.left * screenW).toInt()
+                val rawTop = (block.normalizedBounds.top * screenH).toInt()
+                val rawW = (block.normalizedBounds.width() * screenW).toInt()
+                val rawH = (block.normalizedBounds.height() * screenH).toInt()
 
-                val rightPx = (leftPx + maxCardWidth).toFloat()
+                val leftPx = (rawLeft - dpToPx(4)).coerceIn(edgePad, (screenW - minCardW - edgePad).coerceAtLeast(edgePad))
+                val maxAvailWidth = (screenW - leftPx - edgePad).coerceAtLeast(minCardW)
+                val targetW = (rawW + dpToPx(12)).coerceIn(minCardW, maxAvailWidth)
+                val targetH = (rawH + dpToPx(4)).coerceAtLeast(minCardH)
+
+                val minTopLimit = if (dockAtBottom) dpToPx(12) else dpToPx(98).coerceAtMost((screenH - dpToPx(44)).coerceAtLeast(0))
+                val maxTopLimit = (screenH - dpToPx(42)).coerceAtLeast(minTopLimit)
+                var topPx = (rawTop - dpToPx(2)).coerceIn(minTopLimit, maxTopLimit)
+
+                val rightPx = (leftPx + targetW).toFloat()
+                // Only nudge if a prior box intersects horizontally and vertically by more than 4dp
                 placedBoxes.forEach { prev ->
-                    val horizOverlap = leftPx < prev.right && rightPx > prev.left
-                    if (horizOverlap && topPx < prev.bottom + dpToPx(6)) {
-                        topPx = (prev.bottom + dpToPx(6)).toInt().coerceIn(minTop, maxTop)
+                    val horizOverlap = leftPx < prev.right - dpToPx(2) && rightPx > prev.left + dpToPx(2)
+                    if (horizOverlap && topPx < prev.bottom + dpToPx(3) && (topPx + targetH) > prev.top + dpToPx(2)) {
+                        topPx = (prev.bottom + dpToPx(4)).toInt().coerceIn(minTopLimit, maxTopLimit)
                     }
                 }
-                val boxHeight = max(estRowHeight, block.normalizedBounds.height() * screenH)
-                placedBoxes.add(RectF(leftPx.toFloat(), topPx.toFloat(), rightPx, topPx + boxHeight))
+
+                val card = buildOverlayBlockCard(
+                    block = block,
+                    targetLangCode = targetLangCode,
+                    bijoyOnlyOutput = bijoyOnlyOutput,
+                    bengaliTypeface = bengaliTypeface,
+                    boxWidthPx = targetW,
+                    boxHeightPx = targetH,
+                    controlBarToKeepFront = controlBar
+                )
+
+                val estPlacedH = max(targetH.toFloat(), dpToPx(28).toFloat())
+                placedBoxes.add(RectF(leftPx.toFloat(), topPx.toFloat(), rightPx, topPx + estPlacedH))
 
                 val cardParams = FrameLayout.LayoutParams(
-                    maxCardWidth,
+                    targetW,
                     FrameLayout.LayoutParams.WRAP_CONTENT
                 ).apply {
                     leftMargin = leftPx
@@ -1030,6 +1053,34 @@ class AALensOverlayService : Service() {
                 root.addView(card, cardParams)
             }
         }
+
+        val barParams = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            if (dockAtBottom) {
+                gravity = Gravity.BOTTOM
+                setMargins(dpToPx(10), 0, dpToPx(10), dpToPx(28))
+            } else {
+                gravity = Gravity.TOP
+                setMargins(dpToPx(10), dpToPx(36), dpToPx(10), 0)
+            }
+        }
+        val hintParams = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            if (dockAtBottom) {
+                gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                setMargins(dpToPx(12), 0, dpToPx(12), dpToPx(84))
+            } else {
+                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                setMargins(dpToPx(12), dpToPx(88), dpToPx(12), 0)
+            }
+        }
+
+        root.addView(controlBar, barParams)
+        root.addView(hintPill, hintParams)
 
         val overlayParams = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
@@ -1047,6 +1098,7 @@ class AALensOverlayService : Service() {
         runCatching { windowManager.addView(root, overlayParams) }
     }
 
+    @SuppressLint("ClickableViewAccessibility")
     private fun buildReaderListCard(
         block: ScreenTextBlock,
         targetLangCode: String,
@@ -1057,14 +1109,16 @@ class AALensOverlayService : Service() {
         val displayText = if (useBijoyOnly) block.translatedBijoyText!! else block.translatedText
         val outIsBn = block.translatedBijoyText != null || (targetLangCode == "bn" && block.detectedSourceLang != "bn")
 
+        val cardBg = GradientDrawable().apply {
+            setColor(Color.argb(242, 15, 23, 42))
+            cornerRadius = dpToPx(16).toFloat()
+            setStroke(dpToPx(1), Color.parseColor("#38BDF8"))
+        }
+
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dpToPx(14), dpToPx(12), dpToPx(14), dpToPx(12))
-            background = GradientDrawable().apply {
-                setColor(Color.argb(242, 15, 23, 42))
-                cornerRadius = dpToPx(16).toFloat()
-                setStroke(dpToPx(1), Color.parseColor("#38BDF8"))
-            }
+            background = cardBg
             elevation = dpToPx(6).toFloat()
 
             val header = TextView(context).apply {
@@ -1100,79 +1154,205 @@ class AALensOverlayService : Service() {
             addView(sourceView)
             addView(translatedView)
 
-            setOnClickListener {
-                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                cm.setPrimaryClip(ClipData.newPlainText("AA Lens Translation", displayText))
-                val speechCode = if (outIsBn) "bn" else "en"
-                ttsManager.speak(block.translatedText, LanguageCatalog.byCode(speechCode).speechLocale)
-                Toast.makeText(
-                    context,
-                    if (useBijoyOnly) "Copied Bijoy & speaking" else "Copied exact translation & speaking",
-                    Toast.LENGTH_SHORT
-                ).show()
+            var downX = 0f
+            var downY = 0f
+            var isPeeking = false
+            var moved = false
+            val holdRunnable = Runnable {
+                if (!moved) {
+                    isPeeking = true
+                    cardBg.setStroke(dpToPx(2), Color.parseColor("#FBBF24"))
+                    header.text = "ORIGINAL • ${block.detectedSourceLang.uppercase()}"
+                    header.setTextColor(Color.parseColor("#FBBF24"))
+                    sourceView.setTextColor(Color.parseColor("#FEF08A"))
+                    sourceView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
+                    translatedView.visibility = View.GONE
+                    performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+                }
+            }
+
+            setOnTouchListener { _, event ->
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downX = event.rawX
+                        downY = event.rawY
+                        isPeeking = false
+                        moved = false
+                        mainHandler.postDelayed(holdRunnable, 120L)
+                        true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        if (abs(event.rawX - downX) > dpToPx(14) || abs(event.rawY - downY) > dpToPx(14)) {
+                            moved = true
+                            mainHandler.removeCallbacks(holdRunnable)
+                        }
+                        isPeeking
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        mainHandler.removeCallbacks(holdRunnable)
+                        if (isPeeking) {
+                            cardBg.setStroke(dpToPx(1), Color.parseColor("#38BDF8"))
+                            header.text = buildString {
+                                append(block.detectedSourceLang.uppercase())
+                                append(" -> ")
+                                append(if (outIsBn) "BN" else "EN")
+                                if (useBijoyOnly) append(" • BIJOY ONLY")
+                            }
+                            header.setTextColor(Color.parseColor("#38BDF8"))
+                            sourceView.setTextColor(Color.parseColor("#CBD5E1"))
+                            sourceView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                            translatedView.visibility = View.VISIBLE
+                            isPeeking = false
+                        } else if (!moved && event.actionMasked == MotionEvent.ACTION_UP) {
+                            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            cm.setPrimaryClip(ClipData.newPlainText("AA Lens Translation", displayText))
+                            val speechCode = if (outIsBn) "bn" else "en"
+                            ttsManager.speak(block.translatedText, LanguageCatalog.byCode(speechCode).speechLocale)
+                            Toast.makeText(
+                                context,
+                                if (useBijoyOnly) "Copied Bijoy & speaking" else "Copied exact translation & speaking",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                        true
+                    }
+                    else -> false
+                }
             }
         }
     }
 
+    @SuppressLint("ClickableViewAccessibility")
     private fun buildOverlayBlockCard(
         block: ScreenTextBlock,
         targetLangCode: String,
         bijoyOnlyOutput: Boolean,
-        bengaliTypeface: Typeface?
+        bengaliTypeface: Typeface?,
+        boxWidthPx: Int,
+        boxHeightPx: Int,
+        controlBarToKeepFront: View
     ): View {
         val useBijoyOnly = bijoyOnlyOutput && !block.translatedBijoyText.isNullOrBlank()
         val displayText = if (useBijoyOnly) block.translatedBijoyText!! else block.translatedText
         val outIsBn = block.translatedBijoyText != null || (targetLangCode == "bn" && block.detectedSourceLang != "bn")
+        val srcIsBn = block.detectedSourceLang == "bn"
+
+        val density = resources.displayMetrics.density.coerceAtLeast(1f)
+        val boxHeightDp = boxHeightPx / density
+        val boxWidthDp = boxWidthPx / density
+        val charsPerLine = (boxWidthDp / 7.2f).coerceAtLeast(8f)
+        val estLines = max(1f, (displayText.length / charsPerLine))
+        val targetSp = ((boxHeightDp / estLines) * 0.56f).coerceIn(10.5f, 16.5f)
+
+        val defaultStrokeColor = if (block.isBijoyEncoded || useBijoyOnly) {
+            Color.parseColor("#22D3EE")
+        } else {
+            Color.parseColor("#818CF8")
+        }
+        val bgDrawable = GradientDrawable().apply {
+            setColor(Color.argb(236, 13, 20, 42))
+            cornerRadius = dpToPx(8).toFloat()
+            setStroke(dpToPx(1), defaultStrokeColor)
+        }
 
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dpToPx(10), dpToPx(7), dpToPx(10), dpToPx(7))
-            background = GradientDrawable().apply {
-                setColor(Color.argb(232, 17, 24, 52))
-                cornerRadius = dpToPx(12).toFloat()
-                setStroke(
-                    dpToPx(1),
-                    if (block.isBijoyEncoded || useBijoyOnly) Color.parseColor("#22D3EE") else Color.parseColor("#818CF8")
-                )
-            }
+            minimumHeight = boxHeightPx
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dpToPx(7), dpToPx(3), dpToPx(7), dpToPx(3))
+            background = bgDrawable
             elevation = dpToPx(6).toFloat()
 
-            val tagText = buildString {
-                append(block.detectedSourceLang.uppercase())
-                append("→")
-                append(if (outIsBn) "BN" else "EN")
-                if (useBijoyOnly) append(" • BIJOY ONLY")
-                else if (block.isBijoyEncoded) append(" • BIJOY INPUT")
-            }
-            val badge = TextView(context).apply {
-                text = tagText
-                setTextColor(Color.parseColor("#38BDF8"))
+            val originalBadge = TextView(context).apply {
+                text = "ORIGINAL • ${block.detectedSourceLang.uppercase()}"
+                setTextColor(Color.parseColor("#FBBF24"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
                 setTypeface(typeface, Typeface.BOLD)
+                visibility = View.GONE
             }
 
-            val translatedView = TextView(context).apply {
+            val defaultFont: Typeface = Typeface.DEFAULT
+            val mainTextView = TextView(context).apply {
                 text = displayText
                 setTextColor(Color.WHITE)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                if (!useBijoyOnly && outIsBn && bengaliTypeface != null) {
-                    typeface = bengaliTypeface
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, targetSp)
+                setLineSpacing(0f, 1.08f)
+                typeface = if (!useBijoyOnly && outIsBn && bengaliTypeface != null) bengaliTypeface else defaultFont
+            }
+
+            addView(originalBadge)
+            addView(mainTextView)
+
+            var downX = 0f
+            var downY = 0f
+            var isPeekingOriginal = false
+            var movedTooFar = false
+
+            val peekOriginalRunnable = Runnable {
+                if (!movedTooFar) {
+                    isPeekingOriginal = true
+                    bgDrawable.setColor(Color.argb(248, 30, 27, 75))
+                    bgDrawable.setStroke(dpToPx(2), Color.parseColor("#FBBF24"))
+                    originalBadge.visibility = View.VISIBLE
+                    mainTextView.text = block.unicodeSourceText
+                    mainTextView.setTextColor(Color.parseColor("#FEF08A"))
+                    mainTextView.setTextSize(TypedValue.COMPLEX_UNIT_SP, max(targetSp, 13f))
+                    mainTextView.typeface = if (srcIsBn && bengaliTypeface != null) bengaliTypeface else defaultFont
+                    bringToFront()
+                    controlBarToKeepFront.bringToFront()
+                    animate().scaleX(1.04f).scaleY(1.04f).setDuration(90L).start()
+                    performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
                 }
             }
 
-            addView(badge)
-            addView(translatedView)
-
-            setOnClickListener {
-                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                cm.setPrimaryClip(ClipData.newPlainText("AA Lens Translation", displayText))
-                val speechCode = if (outIsBn) "bn" else "en"
-                ttsManager.speak(block.translatedText, LanguageCatalog.byCode(speechCode).speechLocale)
-                Toast.makeText(
-                    context,
-                    if (useBijoyOnly) "Copied Bijoy & speaking" else "Copied exact translation & speaking",
-                    Toast.LENGTH_SHORT
-                ).show()
+            setOnTouchListener { _, event ->
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downX = event.rawX
+                        downY = event.rawY
+                        isPeekingOriginal = false
+                        movedTooFar = false
+                        mainHandler.postDelayed(peekOriginalRunnable, 115L)
+                        true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        if (abs(event.rawX - downX) > dpToPx(14) || abs(event.rawY - downY) > dpToPx(14)) {
+                            movedTooFar = true
+                            mainHandler.removeCallbacks(peekOriginalRunnable)
+                        }
+                        true
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        mainHandler.removeCallbacks(peekOriginalRunnable)
+                        if (isPeekingOriginal) {
+                            bgDrawable.setColor(Color.argb(236, 13, 20, 42))
+                            bgDrawable.setStroke(dpToPx(1), defaultStrokeColor)
+                            originalBadge.visibility = View.GONE
+                            mainTextView.text = displayText
+                            mainTextView.setTextColor(Color.WHITE)
+                            mainTextView.setTextSize(TypedValue.COMPLEX_UNIT_SP, targetSp)
+                            mainTextView.typeface = if (!useBijoyOnly && outIsBn && bengaliTypeface != null) bengaliTypeface else defaultFont
+                            animate().scaleX(1f).scaleY(1f).setDuration(80L).start()
+                            isPeekingOriginal = false
+                        } else if (!movedTooFar && event.actionMasked == MotionEvent.ACTION_UP) {
+                            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            cm.setPrimaryClip(ClipData.newPlainText("AA Lens Translation", displayText))
+                            val speechCode = if (outIsBn) "bn" else "en"
+                            ttsManager.speak(block.translatedText, LanguageCatalog.byCode(speechCode).speechLocale)
+                            Toast.makeText(
+                                context,
+                                if (useBijoyOnly) {
+                                    "Copied Bijoy • Hold box to see original"
+                                } else {
+                                    "Copied & speaking • Hold box to see original"
+                                },
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                        true
+                    }
+                    else -> false
+                }
             }
         }
     }

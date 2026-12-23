@@ -2,15 +2,14 @@ package com.example.ocr
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.Canvas
-import android.graphics.ColorMatrix
-import android.graphics.ColorMatrixColorFilter
-import android.graphics.Paint
 import android.graphics.RectF
 import com.example.bijoy.BijoyConverter
 import com.googlecode.tesseract.android.TessBaseAPI
 import java.io.File
 import java.io.FileOutputStream
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
 
 data class BengaliOcrBlock(
     val text: String,
@@ -20,7 +19,8 @@ data class BengaliOcrBlock(
 
 /**
  * Offline on-device Bengali script OCR engine powered by Tesseract LSTM (ben.traineddata).
- * Automatically adapts dark-mode screens (white-on-dark) for high-accuracy Bangla recognition.
+ * Features multi-pass contrast stretching, unsharp-mask deblurring, dark-mode inversion,
+ * adaptive local binarization rescue for blurry/faint text, and tight line-to-paragraph grouping.
  */
 class BengaliOcrEngine(private val context: Context) {
 
@@ -61,63 +61,197 @@ class BengaliOcrEngine(private val context: Context) {
         }.getOrNull()
     }
 
-    fun recognizeBengaliBlocks(sourceBitmap: Bitmap): List<BengaliOcrBlock> {
+    fun recognizeBengaliBlocks(
+        sourceBitmap: Bitmap,
+        aggressiveBlurRescue: Boolean = false
+    ): List<BengaliOcrBlock> {
         synchronized(lock) {
             val api = ensureInitialized() ?: return emptyList()
-            val prepared = prepareBitmapForTesseract(sourceBitmap)
-            val prepW = prepared.width.coerceAtLeast(1)
-            val prepH = prepared.height.coerceAtLeast(1)
-            val results = mutableListOf<BengaliOcrBlock>()
 
-            try {
-                api.setImage(prepared)
-                // Trigger recognition & layout analysis
-                val fullText = api.getUTF8Text().orEmpty()
-                if (fullText.isBlank() || !BijoyConverter.containsBengaliUnicode(fullText)) {
-                    return emptyList()
-                }
-
-                val iterator = api.getResultIterator() ?: return emptyList()
-                try {
-                    iterator.begin()
-                    val level = TessBaseAPI.PageIteratorLevel.RIL_PARA
-                    do {
-                        val raw = iterator.getUTF8Text(level)?.trim().orEmpty()
-                        val conf = iterator.confidence(level)
-                        if (raw.isNotEmpty() && conf >= 35f && BijoyConverter.containsBengaliUnicode(raw)) {
-                            val clean = cleanBengaliOcrText(raw)
-                            if (clean.length >= 2 && BijoyConverter.containsBengaliUnicode(clean)) {
-                                val box = iterator.getBoundingRect(level)
-                                if (box != null && box.width() > 4 && box.height() > 4) {
-                                    results.add(
-                                        BengaliOcrBlock(
-                                            text = clean,
-                                            normalizedBounds = RectF(
-                                                (box.left.toFloat() / prepW).coerceIn(0f, 1f),
-                                                (box.top.toFloat() / prepH).coerceIn(0f, 1f),
-                                                (box.right.toFloat() / prepW).coerceIn(0f, 1f),
-                                                (box.bottom.toFloat() / prepH).coerceIn(0f, 1f)
-                                            ),
-                                            confidence = conf
-                                        )
-                                    )
-                                }
-                            }
-                        }
-                    } while (iterator.next(level))
-                } finally {
-                    runCatching { iterator.delete() }
-                }
-            } catch (_: Throwable) {
-                // Keep OCR resilient on malformed/empty bitmaps
+            // Pass 1: Crisp contrast-normalized + unsharp-masked + auto dark-mode inverted image
+            val pass1Bitmap = OcrImageEnhancer.enhanceForBlurryText(
+                src = sourceBitmap,
+                minWidthForSharpness = 1120,
+                maxDimension = 1480,
+                sharpenStrength = 1.2f,
+                contrastStretch = true,
+                invertIfDark = true
+            )
+            val pass1Blocks = try {
+                runTesseractLines(api, pass1Bitmap, minConfidence = 33f)
             } finally {
-                runCatching { api.clear() }
-                if (prepared !== sourceBitmap && !prepared.isRecycled) {
-                    prepared.recycle()
+                if (pass1Bitmap !== sourceBitmap && !pass1Bitmap.isRecycled) {
+                    pass1Bitmap.recycle()
                 }
             }
-            return results
+
+            val avgConf = if (pass1Blocks.isNotEmpty()) {
+                pass1Blocks.map { it.confidence }.average().toFloat()
+            } else {
+                0f
+            }
+
+            val needsBlurRescue = aggressiveBlurRescue || pass1Blocks.isEmpty() ||
+                (pass1Blocks.size <= 2 && avgConf < 64f) ||
+                avgConf < 54f
+
+            val mergedLines = if (needsBlurRescue) {
+                // Pass 2: Adaptive local binarization + strong sharpening for blurry/low-contrast screens
+                val pass2Bitmap = OcrImageEnhancer.enhanceAdaptiveBinarized(
+                    src = sourceBitmap,
+                    minWidthForSharpness = 1200,
+                    maxDimension = 1520
+                )
+                val pass2Blocks = try {
+                    runTesseractLines(api, pass2Bitmap, minConfidence = 28f)
+                } finally {
+                    if (pass2Bitmap !== sourceBitmap && !pass2Bitmap.isRecycled) {
+                        pass2Bitmap.recycle()
+                    }
+                }
+                mergeLinePasses(pass1Blocks, pass2Blocks)
+            } else {
+                pass1Blocks
+            }
+
+            return groupLinesIntoCohesiveBlocks(mergedLines)
         }
+    }
+
+    private fun runTesseractLines(
+        api: TessBaseAPI,
+        bitmap: Bitmap,
+        minConfidence: Float
+    ): List<BengaliOcrBlock> {
+        val w = bitmap.width.coerceAtLeast(1)
+        val h = bitmap.height.coerceAtLeast(1)
+        val lines = mutableListOf<BengaliOcrBlock>()
+
+        try {
+            api.setImage(bitmap)
+            val fullText = api.getUTF8Text().orEmpty()
+            if (fullText.isBlank() || !BijoyConverter.containsBengaliUnicode(fullText)) {
+                return emptyList()
+            }
+
+            val iterator = api.getResultIterator() ?: return emptyList()
+            try {
+                iterator.begin()
+                val level = TessBaseAPI.PageIteratorLevel.RIL_TEXTLINE
+                do {
+                    val raw = iterator.getUTF8Text(level)?.trim().orEmpty()
+                    val conf = iterator.confidence(level)
+                    if (raw.isNotEmpty() && conf >= minConfidence && BijoyConverter.containsBengaliUnicode(raw)) {
+                        val clean = cleanBengaliOcrText(raw)
+                        if (clean.length >= 2 && BijoyConverter.containsBengaliUnicode(clean)) {
+                            val box = iterator.getBoundingRect(level)
+                            if (box != null && box.width() > 4 && box.height() > 4) {
+                                lines.add(
+                                    BengaliOcrBlock(
+                                        text = clean,
+                                        normalizedBounds = RectF(
+                                            (box.left.toFloat() / w).coerceIn(0f, 1f),
+                                            (box.top.toFloat() / h).coerceIn(0f, 1f),
+                                            (box.right.toFloat() / w).coerceIn(0f, 1f),
+                                            (box.bottom.toFloat() / h).coerceIn(0f, 1f)
+                                        ),
+                                        confidence = conf
+                                    )
+                                )
+                            }
+                        }
+                    }
+                } while (iterator.next(level))
+            } finally {
+                runCatching { iterator.delete() }
+            }
+        } catch (_: Throwable) {
+            // Resilient against malformed bitmaps
+        } finally {
+            runCatching { api.clear() }
+        }
+        return lines
+    }
+
+    private fun mergeLinePasses(
+        primary: List<BengaliOcrBlock>,
+        rescue: List<BengaliOcrBlock>
+    ): List<BengaliOcrBlock> {
+        if (primary.isEmpty()) return rescue
+        if (rescue.isEmpty()) return primary
+
+        val combined = primary.toMutableList()
+        rescue.forEach { cand ->
+            val matchIndex = combined.indexOfFirst { existing ->
+                rectOverlapRatio(existing.normalizedBounds, cand.normalizedBounds) > 0.45f
+            }
+            if (matchIndex < 0) {
+                combined.add(cand)
+            } else {
+                val existing = combined[matchIndex]
+                val candBetter = cand.confidence > existing.confidence + 6f ||
+                    (cand.text.length > existing.text.length + 3 && cand.confidence >= existing.confidence - 4f)
+                if (candBetter) {
+                    combined[matchIndex] = cand
+                }
+            }
+        }
+        return combined
+    }
+
+    /**
+     * Groups tightly stacked Bengali lines belonging to the same paragraph so translations
+     * stay grammatically fluent while bounding boxes align accurately to on-screen text.
+     */
+    private fun groupLinesIntoCohesiveBlocks(lines: List<BengaliOcrBlock>): List<BengaliOcrBlock> {
+        if (lines.size <= 1) return lines
+        val sorted = lines.sortedWith(compareBy({ it.normalizedBounds.top }, { it.normalizedBounds.left }))
+        val grouped = mutableListOf<BengaliOcrBlock>()
+
+        for (line in sorted) {
+            val prev = grouped.lastOrNull()
+            if (prev != null && shouldMergeLines(prev.normalizedBounds, line.normalizedBounds)) {
+                val mergedRect = RectF(
+                    min(prev.normalizedBounds.left, line.normalizedBounds.left),
+                    min(prev.normalizedBounds.top, line.normalizedBounds.top),
+                    max(prev.normalizedBounds.right, line.normalizedBounds.right),
+                    max(prev.normalizedBounds.bottom, line.normalizedBounds.bottom)
+                )
+                grouped[grouped.lastIndex] = BengaliOcrBlock(
+                    text = "${prev.text} ${line.text}".trim(),
+                    normalizedBounds = mergedRect,
+                    confidence = (prev.confidence + line.confidence) / 2f
+                )
+            } else {
+                grouped.add(line)
+            }
+        }
+        return grouped
+    }
+
+    private fun shouldMergeLines(a: RectF, b: RectF): Boolean {
+        val gapY = b.top - a.bottom
+        val maxH = max(a.height(), b.height()).coerceAtLeast(0.01f)
+        val minH = min(a.height(), b.height()).coerceAtLeast(0.005f)
+        if (gapY < -minH * 0.4f || gapY > maxH * 0.8f) return false
+        if (maxH / minH > 1.55f) return false
+
+        val horizOverlap = min(a.right, b.right) > max(a.left, b.left)
+        val leftAligned = abs(a.left - b.left) < 0.12f
+        val centerAligned = abs(a.centerX() - b.centerX()) < 0.14f
+        return horizOverlap && (leftAligned || centerAligned)
+    }
+
+    private fun rectOverlapRatio(a: RectF, b: RectF): Float {
+        val left = max(a.left, b.left)
+        val top = max(a.top, b.top)
+        val right = min(a.right, b.right)
+        val bottom = min(a.bottom, b.bottom)
+        if (right <= left || bottom <= top) return 0f
+        val intersection = (right - left) * (bottom - top)
+        val areaA = max(a.width() * a.height(), 0.0001f)
+        val areaB = max(b.width() * b.height(), 0.0001f)
+        return intersection / min(areaA, areaB)
     }
 
     private fun cleanBengaliOcrText(raw: String): String {
@@ -126,86 +260,6 @@ class BengaliOcrEngine(private val context: Context) {
             .replace(Regex("\\s*\n\\s*"), " ")
             .replace(Regex("\\s{2,}"), " ")
             .trim()
-    }
-
-    private fun prepareBitmapForTesseract(src: Bitmap): Bitmap {
-        val w = src.width.coerceAtLeast(1)
-        val h = src.height.coerceAtLeast(1)
-        val targetW: Int
-        val targetH: Int
-        when {
-            w > 960 -> {
-                val scale = 960f / w.toFloat()
-                targetW = 960
-                targetH = (h * scale).toInt().coerceAtLeast(1)
-            }
-            w < 460 -> {
-                val scale = (720f / w.toFloat()).coerceAtMost(2.2f)
-                targetW = (w * scale).toInt().coerceAtLeast(1)
-                targetH = (h * scale).toInt().coerceAtLeast(1)
-            }
-            else -> {
-                targetW = w
-                targetH = h
-            }
-        }
-
-        val scaled = if (targetW != w || targetH != h || src.config != Bitmap.Config.ARGB_8888) {
-            Bitmap.createScaledBitmap(src, targetW, targetH, true).let {
-                if (it.config == Bitmap.Config.ARGB_8888) it
-                else it.copy(Bitmap.Config.ARGB_8888, false).also { copied ->
-                    if (it !== src && !it.isRecycled) it.recycle()
-                }
-            }
-        } else {
-            src
-        }
-
-        // Sample brightness to detect dark-mode UI (white text on dark background) and invert to dark-on-light
-        val isDarkScreen = isMostlyDark(scaled)
-        if (!isDarkScreen) return scaled
-
-        val inverted = Bitmap.createBitmap(scaled.width, scaled.height, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(inverted)
-        val paint = Paint().apply {
-            colorFilter = ColorMatrixColorFilter(
-                ColorMatrix(
-                    floatArrayOf(
-                        -1f, 0f, 0f, 0f, 255f,
-                        0f, -1f, 0f, 0f, 255f,
-                        0f, 0f, -1f, 0f, 255f,
-                        0f, 0f, 0f, 1f, 0f
-                    )
-                )
-            )
-        }
-        canvas.drawBitmap(scaled, 0f, 0f, paint)
-        if (scaled !== src && !scaled.isRecycled) {
-            scaled.recycle()
-        }
-        return inverted
-    }
-
-    private fun isMostlyDark(bmp: Bitmap): Boolean {
-        val stepX = (bmp.width / 12).coerceAtLeast(1)
-        val stepY = (bmp.height / 16).coerceAtLeast(1)
-        var sum = 0L
-        var count = 0
-        var y = stepY / 2
-        while (y < bmp.height) {
-            var x = stepX / 2
-            while (x < bmp.width) {
-                val px = bmp.getPixel(x, y)
-                val r = (px shr 16) and 0xFF
-                val g = (px shr 8) and 0xFF
-                val b = px and 0xFF
-                sum += (r * 30 + g * 59 + b * 11) / 100
-                count++
-                x += stepX
-            }
-            y += stepY
-        }
-        return count > 0 && (sum / count) < 115
     }
 
     fun release() {
