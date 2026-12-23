@@ -1,0 +1,744 @@
+package com.example.aalens
+
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.ImageReader
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.provider.Settings
+import android.util.DisplayMetrics
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowManager
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
+import androidx.core.app.NotificationCompat
+import androidx.core.content.res.ResourcesCompat
+import com.example.MainActivity
+import com.example.R
+import com.example.ocr.ScreenOcrEngine
+import com.example.ocr.ScreenScanResult
+import com.example.ocr.ScreenTextBlock
+import com.example.translation.LanguageCatalog
+import com.example.translation.OfflineTranslatorManager
+import com.example.voice.TtsManager
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlin.math.abs
+
+object AALensLiveState {
+    private val _isLiveActive = MutableStateFlow(false)
+    val isLiveActive: StateFlow<Boolean> = _isLiveActive.asStateFlow()
+
+    private val _isScanning = MutableStateFlow(false)
+    val isScanning: StateFlow<Boolean> = _isScanning.asStateFlow()
+
+    internal fun setLiveActive(active: Boolean) {
+        _isLiveActive.value = active
+    }
+
+    internal fun setScanning(scanning: Boolean) {
+        _isScanning.value = scanning
+    }
+}
+
+/**
+ * Foreground service managing:
+ * 1. Persistent interactive notification with Turn ON / Scan Screen / Turn OFF actions.
+ * 2. Draggable 3D floating AA Lens orb over the home screen and other apps.
+ * 3. MediaProjection screen capture + ML Kit auto word/sentence/language + Bijoy OCR translation overlay.
+ */
+class AALensOverlayService : Service() {
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private lateinit var windowManager: WindowManager
+    private lateinit var prefsRepo: AALensPreferencesRepository
+    private lateinit var translatorManager: OfflineTranslatorManager
+    private lateinit var ocrEngine: ScreenOcrEngine
+    private lateinit var ttsManager: TtsManager
+
+    private var mediaProjection: MediaProjection? = null
+    private var virtualDisplay: VirtualDisplay? = null
+    private var imageReader: ImageReader? = null
+
+    private var floatingOrbView: View? = null
+    private var overlayResultsView: View? = null
+    private var orbParams: WindowManager.LayoutParams? = null
+
+    private val projectionCallback = object : MediaProjection.Callback() {
+        override fun onStop() {
+            mainHandler.post {
+                turnOffLiveOverlay(postStandby = true)
+            }
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        prefsRepo = AALensPreferencesRepository(applicationContext)
+        translatorManager = OfflineTranslatorManager()
+        ocrEngine = ScreenOcrEngine(applicationContext, translatorManager)
+        ttsManager = TtsManager(applicationContext)
+        createNotificationChannel(this)
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_START_PROJECTION -> {
+                val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
+                val resultData: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(EXTRA_RESULT_DATA)
+                }
+                if (resultCode == Activity.RESULT_OK && resultData != null) {
+                    startForegroundProjection(resultCode, resultData)
+                } else {
+                    turnOffLiveOverlay(postStandby = true)
+                }
+            }
+
+            ACTION_SCAN_SCREEN -> {
+                if (mediaProjection != null) {
+                    captureAndTranslateCurrentScreen()
+                } else {
+                    val authIntent = Intent(this, ScreenCaptureAuthActivity::class.java).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    startActivity(authIntent)
+                }
+            }
+
+            ACTION_TURN_OFF -> {
+                turnOffLiveOverlay(postStandby = true)
+            }
+
+            ACTION_STOP_COMPLETELY -> {
+                turnOffLiveOverlay(postStandby = false)
+                stopSelf()
+            }
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun startForegroundProjection(resultCode: Int, resultData: Intent) {
+        val activeNotif = buildActiveNotification(this)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                NOTIFICATION_ID,
+                activeNotif,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, activeNotif)
+        }
+
+        val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        mediaProjection?.unregisterCallback(projectionCallback)
+        mediaProjection?.stop()
+
+        mediaProjection = mgr.getMediaProjection(resultCode, resultData)?.apply {
+            registerCallback(projectionCallback, mainHandler)
+        }
+
+        AALensLiveState.setLiveActive(true)
+        if (Settings.canDrawOverlays(this)) {
+            showFloatingOrb()
+        }
+        Toast.makeText(this, "AA Lens active! Tap the floating orb or notification 'Scan Screen'.", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun turnOffLiveOverlay(postStandby: Boolean) {
+        removeResultsOverlay()
+        removeFloatingOrb()
+        releaseCaptureResources()
+        runCatching {
+            mediaProjection?.unregisterCallback(projectionCallback)
+            mediaProjection?.stop()
+        }
+        mediaProjection = null
+        AALensLiveState.setLiveActive(false)
+        AALensLiveState.setScanning(false)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } else {
+            @Suppress("DEPRECATION")
+            stopForeground(true)
+        }
+
+        if (postStandby) {
+            postStandbyNotification(this)
+        } else {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.cancel(NOTIFICATION_ID)
+        }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun showFloatingOrb() {
+        if (floatingOrbView != null || !Settings.canDrawOverlays(this)) return
+
+        val orbSizePx = dpToPx(56)
+        val container = FrameLayout(this).apply {
+            val bg = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                intArrayOf(Color.parseColor("#22D3EE"), Color.parseColor("#4F46E5"))
+            ).apply {
+                shape = GradientDrawable.OVAL
+                setStroke(dpToPx(2), Color.argb(180, 255, 255, 255))
+            }
+            background = bg
+            elevation = dpToPx(10).toFloat()
+
+            val icon = ImageView(context).apply {
+                setImageResource(android.R.drawable.ic_menu_search)
+                setColorFilter(Color.WHITE)
+                val pad = dpToPx(14)
+                setPadding(pad, pad, pad, pad)
+            }
+            addView(icon, FrameLayout.LayoutParams(orbSizePx, orbSizePx))
+        }
+
+        val (screenW, screenH) = getScreenBounds()
+        val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
+
+        val params = WindowManager.LayoutParams(
+            orbSizePx,
+            orbSizePx,
+            overlayType,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = screenW - orbSizePx - dpToPx(16)
+            y = screenH / 3
+        }
+
+        var initialX = 0
+        var initialY = 0
+        var initialTouchX = 0f
+        var initialTouchY = 0f
+        var isClick = true
+
+        container.setOnTouchListener { _, event ->
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    initialX = params.x
+                    initialY = params.y
+                    initialTouchX = event.rawX
+                    initialTouchY = event.rawY
+                    isClick = true
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = (event.rawX - initialTouchX).toInt()
+                    val dy = (event.rawY - initialTouchY).toInt()
+                    if (abs(dx) > 10 || abs(dy) > 10) {
+                        isClick = false
+                    }
+                    params.x = initialX + dx
+                    params.y = initialY + dy
+                    runCatching { windowManager.updateViewLayout(container, params) }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (isClick) {
+                        captureAndTranslateCurrentScreen()
+                    } else {
+                        // Snap to nearest horizontal screen edge
+                        params.x = if (params.x + orbSizePx / 2 < screenW / 2) {
+                            dpToPx(12)
+                        } else {
+                            screenW - orbSizePx - dpToPx(12)
+                        }
+                        runCatching { windowManager.updateViewLayout(container, params) }
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+
+        orbParams = params
+        floatingOrbView = container
+        runCatching { windowManager.addView(container, params) }
+    }
+
+    private fun removeFloatingOrb() {
+        floatingOrbView?.let { view ->
+            runCatching { windowManager.removeView(view) }
+        }
+        floatingOrbView = null
+    }
+
+    private fun removeResultsOverlay() {
+        overlayResultsView?.let { view ->
+            runCatching { windowManager.removeView(view) }
+        }
+        overlayResultsView = null
+    }
+
+    private fun captureAndTranslateCurrentScreen() {
+        val projection = mediaProjection
+        if (projection == null) {
+            val authIntent = Intent(this, ScreenCaptureAuthActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(authIntent)
+            return
+        }
+        if (AALensLiveState.isScanning.value) return
+
+        AALensLiveState.setScanning(true)
+        removeResultsOverlay()
+        floatingOrbView?.visibility = View.GONE
+
+        // Wait briefly so the orb/overlay disappear cleanly from the display buffer
+        mainHandler.postDelayed({
+            grabSingleScreenFrame(projection) { bitmap ->
+                floatingOrbView?.visibility = View.VISIBLE
+                if (bitmap == null) {
+                    AALensLiveState.setScanning(false)
+                    Toast.makeText(this, "Could not capture screen frame. Try again.", Toast.LENGTH_SHORT).show()
+                    return@grabSingleScreenFrame
+                }
+
+                serviceScope.launch {
+                    val prefs = prefsRepo.preferencesFlow.first()
+                    val result = ocrEngine.scanBitmapAndTranslate(
+                        bitmap = bitmap,
+                        sourceCode = prefs.sourceLangCode,
+                        targetCode = prefs.targetLangCode,
+                        autoDecodeBijoy = prefs.autoDecodeBijoy,
+                        offlineOnly = prefs.offlineOnlyMode,
+                        autoDetectSourceLanguage = true
+                    )
+                    bitmap.recycle()
+                    AALensLiveState.setScanning(false)
+
+                    result.onSuccess { scanResult ->
+                        if (scanResult.blocks.isEmpty()) {
+                            Toast.makeText(
+                                this@AALensOverlayService,
+                                "No words or sentences detected on screen.",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        } else {
+                            showTranslatedOverlayCards(scanResult, prefs.targetLangCode)
+                        }
+                    }.onFailure { err ->
+                        Toast.makeText(
+                            this@AALensOverlayService,
+                            err.localizedMessage ?: "Screen translation failed.",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            }
+        }, 160L)
+    }
+
+    private fun grabSingleScreenFrame(projection: MediaProjection, onBitmapReady: (Bitmap?) -> Unit) {
+        releaseCaptureResources()
+        val (width, height) = getScreenBounds()
+        val densityDpi = resources.displayMetrics.densityDpi
+
+        try {
+            val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+            imageReader = reader
+            virtualDisplay = projection.createVirtualDisplay(
+                "AALensScreenCapture",
+                width,
+                height,
+                densityDpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                reader.surface,
+                null,
+                mainHandler
+            )
+
+            mainHandler.postDelayed({
+                val image = runCatching { reader.acquireLatestImage() }.getOrNull()
+                if (image == null) {
+                    releaseCaptureResources()
+                    onBitmapReady(null)
+                    return@postDelayed
+                }
+
+                val bitmap = try {
+                    val plane = image.planes[0]
+                    val buffer = plane.buffer
+                    val pixelStride = plane.pixelStride
+                    val rowStride = plane.rowStride
+                    val rowPadding = rowStride - pixelStride * width
+                    val rawBitmap = Bitmap.createBitmap(
+                        width + rowPadding / pixelStride,
+                        height,
+                        Bitmap.Config.ARGB_8888
+                    )
+                    rawBitmap.copyPixelsFromBuffer(buffer)
+                    val cropped = Bitmap.createBitmap(rawBitmap, 0, 0, width, height)
+                    if (cropped != rawBitmap) rawBitmap.recycle()
+                    cropped
+                } catch (_: Exception) {
+                    null
+                } finally {
+                    image.close()
+                    releaseCaptureResources()
+                }
+                onBitmapReady(bitmap)
+            }, 220L)
+        } catch (_: Exception) {
+            releaseCaptureResources()
+            onBitmapReady(null)
+        }
+    }
+
+    private fun releaseCaptureResources() {
+        runCatching { virtualDisplay?.release() }
+        virtualDisplay = null
+        runCatching { imageReader?.close() }
+        imageReader = null
+    }
+
+    private fun showTranslatedOverlayCards(scanResult: ScreenScanResult, targetLangCode: String) {
+        if (!Settings.canDrawOverlays(this)) return
+        removeResultsOverlay()
+
+        val (screenW, screenH) = getScreenBounds()
+        val bengaliTypeface: Typeface? = runCatching {
+            ResourcesCompat.getFont(this, R.font.hind_siliguri)
+        }.getOrNull()
+
+        val root = FrameLayout(this).apply {
+            setBackgroundColor(Color.argb(95, 6, 10, 26))
+            setOnClickListener { removeResultsOverlay() }
+        }
+
+        // Top floating 3D control bar
+        val controlBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            val padH = dpToPx(14)
+            val padV = dpToPx(10)
+            setPadding(padH, padV, padH, padV)
+            background = GradientDrawable().apply {
+                setColor(Color.argb(242, 15, 23, 42))
+                cornerRadius = dpToPx(24).toFloat()
+                setStroke(dpToPx(1), Color.parseColor("#38BDF8"))
+            }
+            elevation = dpToPx(12).toFloat()
+        }
+
+        val statusTitle = TextView(this).apply {
+            text = "AA Lens • ${scanResult.blocks.size} detected (tap card to copy/speak)"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTypeface(typeface, Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        val rescanBtn = TextView(this).apply {
+            text = "Rescan"
+            setTextColor(Color.parseColor("#22D3EE"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(dpToPx(12), dpToPx(8), dpToPx(12), dpToPx(8))
+            setOnClickListener { captureAndTranslateCurrentScreen() }
+        }
+
+        val closeBtn = TextView(this).apply {
+            text = "Close ✕"
+            setTextColor(Color.parseColor("#FB7185"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(dpToPx(12), dpToPx(8), dpToPx(8), dpToPx(8))
+            setOnClickListener { removeResultsOverlay() }
+        }
+
+        controlBar.addView(statusTitle)
+        controlBar.addView(rescanBtn)
+        controlBar.addView(closeBtn)
+
+        val barParams = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            gravity = Gravity.TOP
+            setMargins(dpToPx(12), dpToPx(40), dpToPx(12), 0)
+        }
+        root.addView(controlBar, barParams)
+
+        // Render translated 3D overlay cards directly over detected screen blocks
+        scanResult.blocks.forEach { block ->
+            val card = buildOverlayBlockCard(block, targetLangCode, bengaliTypeface)
+            val leftPx = (block.normalizedBounds.left * screenW).toInt().coerceIn(dpToPx(6), screenW - dpToPx(120))
+            val topPx = (block.normalizedBounds.top * screenH).toInt().coerceIn(dpToPx(96), screenH - dpToPx(80))
+            val maxCardWidth = ((block.normalizedBounds.width() * screenW).toInt() + dpToPx(24))
+                .coerceIn(dpToPx(130), screenW - leftPx - dpToPx(8))
+
+            val cardParams = FrameLayout.LayoutParams(
+                maxCardWidth,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                leftMargin = leftPx
+                topMargin = topPx
+            }
+            root.addView(card, cardParams)
+        }
+
+        val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
+
+        val overlayParams = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            overlayType,
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        )
+
+        overlayResultsView = root
+        runCatching { windowManager.addView(root, overlayParams) }
+    }
+
+    private fun buildOverlayBlockCard(
+        block: ScreenTextBlock,
+        targetLangCode: String,
+        bengaliTypeface: Typeface?
+    ): View {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dpToPx(10), dpToPx(7), dpToPx(10), dpToPx(7))
+            background = GradientDrawable().apply {
+                setColor(Color.argb(232, 17, 24, 52))
+                cornerRadius = dpToPx(12).toFloat()
+                setStroke(
+                    dpToPx(1),
+                    if (block.isBijoyEncoded) Color.parseColor("#22D3EE") else Color.parseColor("#818CF8")
+                )
+            }
+            elevation = dpToPx(6).toFloat()
+
+            val tagText = buildString {
+                append(block.detectedSourceLang.uppercase())
+                if (block.isBijoyEncoded) append(" • BIJOY")
+            }
+            val badge = TextView(context).apply {
+                text = tagText
+                setTextColor(Color.parseColor("#38BDF8"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+                setTypeface(typeface, Typeface.BOLD)
+            }
+
+            val translatedView = TextView(context).apply {
+                text = block.translatedText
+                setTextColor(Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                if (targetLangCode == "bn" && bengaliTypeface != null) {
+                    typeface = bengaliTypeface
+                }
+            }
+
+            addView(badge)
+            addView(translatedView)
+
+            setOnClickListener {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                val textToCopy = block.translatedBijoyText ?: block.translatedText
+                cm.setPrimaryClip(ClipData.newPlainText("AA Lens Translation", textToCopy))
+                ttsManager.speak(block.translatedText, LanguageCatalog.byCode(targetLangCode).speechLocale)
+                Toast.makeText(context, "Copied & speaking translation", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun getScreenBounds(): Pair<Int, Int> {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = windowManager.maximumWindowMetrics.bounds
+            bounds.width().coerceAtLeast(1) to bounds.height().coerceAtLeast(1)
+        } else {
+            val metrics = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay.getRealMetrics(metrics)
+            metrics.widthPixels.coerceAtLeast(1) to metrics.heightPixels.coerceAtLeast(1)
+        }
+    }
+
+    private fun dpToPx(dp: Int): Int {
+        return TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP,
+            dp.toFloat(),
+            resources.displayMetrics
+        ).toInt()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onDestroy() {
+        super.onDestroy()
+        removeResultsOverlay()
+        removeFloatingOrb()
+        releaseCaptureResources()
+        runCatching {
+            mediaProjection?.unregisterCallback(projectionCallback)
+            mediaProjection?.stop()
+        }
+        ttsManager.release()
+        serviceScope.cancel()
+    }
+
+    companion object {
+        const val CHANNEL_ID = "aa_lens_screen_translator"
+        const val NOTIFICATION_ID = 7071
+
+        const val ACTION_START_PROJECTION = "com.example.aalens.ACTION_START_PROJECTION"
+        const val ACTION_SCAN_SCREEN = "com.example.aalens.ACTION_SCAN_SCREEN"
+        const val ACTION_TURN_OFF = "com.example.aalens.ACTION_TURN_OFF"
+        const val ACTION_STOP_COMPLETELY = "com.example.aalens.ACTION_STOP_COMPLETELY"
+
+        const val EXTRA_RESULT_CODE = "extra_result_code"
+        const val EXTRA_RESULT_DATA = "extra_result_data"
+
+        fun createNotificationChannel(context: Context) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                val channel = NotificationChannel(
+                    CHANNEL_ID,
+                    context.getString(R.string.notif_channel_name),
+                    NotificationManager.IMPORTANCE_LOW
+                ).apply {
+                    description = context.getString(R.string.notif_channel_desc)
+                    setShowBadge(false)
+                }
+                nm.createNotificationChannel(channel)
+            }
+        }
+
+        fun postStandbyNotification(context: Context) {
+            createNotificationChannel(context)
+            val openAppIntent = PendingIntent.getActivity(
+                context,
+                1,
+                Intent(context, MainActivity::class.java),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val turnOnIntent = PendingIntent.getActivity(
+                context,
+                2,
+                Intent(context, ScreenCaptureAuthActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                },
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            val notification = NotificationCompat.Builder(context, CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.ic_menu_search)
+                .setContentTitle(context.getString(R.string.notif_title))
+                .setContentText(context.getString(R.string.notif_text_standby))
+                .setContentIntent(openAppIntent)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .addAction(
+                    android.R.drawable.ic_media_play,
+                    context.getString(R.string.notif_action_turn_on),
+                    turnOnIntent
+                )
+                .build()
+
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            runCatching { nm.notify(NOTIFICATION_ID, notification) }
+        }
+
+        fun buildActiveNotification(context: Context): Notification {
+            createNotificationChannel(context)
+            val openAppIntent = PendingIntent.getActivity(
+                context,
+                1,
+                Intent(context, MainActivity::class.java),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val scanIntent = PendingIntent.getService(
+                context,
+                3,
+                Intent(context, AALensOverlayService::class.java).apply { action = ACTION_SCAN_SCREEN },
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val turnOffIntent = PendingIntent.getService(
+                context,
+                4,
+                Intent(context, AALensOverlayService::class.java).apply { action = ACTION_TURN_OFF },
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            return NotificationCompat.Builder(context, CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.ic_menu_search)
+                .setContentTitle(context.getString(R.string.notif_title))
+                .setContentText(context.getString(R.string.notif_text_active))
+                .setContentIntent(openAppIntent)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .addAction(
+                    android.R.drawable.ic_menu_camera,
+                    context.getString(R.string.notif_action_scan_now),
+                    scanIntent
+                )
+                .addAction(
+                    android.R.drawable.ic_menu_close_clear_cancel,
+                    context.getString(R.string.notif_action_turn_off),
+                    turnOffIntent
+                )
+                .build()
+        }
+    }
+}

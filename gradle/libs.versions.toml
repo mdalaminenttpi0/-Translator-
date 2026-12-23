@@ -42,6 +42,7 @@ credentials = "1.5.0"
 googleid = "1.1.1"
 mlkitTranslate = "17.0.3"
 mlkitTextRecognition = "16.0.1"
+mlkitLanguageId = "17.0.6"
 kotlinxSerializationJson = "1.8.0"
 
 
@@ -102,6 +103,7 @@ googleid = { group = "com.google.android.libraries.identity.googleid", name = "g
 mlkit-translate = { group = "com.google.mlkit", name = "translate", version.ref = "mlkitTranslate" }
 mlkit-text-recognition = { group = "com.google.mlkit", name = "text-recognition", version.ref = "mlkitTextRecognition" }
 mlkit-text-recognition-devanagari = { group = "com.google.mlkit", name = "text-recognition-devanagari", version.ref = "mlkitTextRecognition" }
+mlkit-language-id = { group = "com.google.mlkit", name = "language-id", version.ref = "mlkitLanguageId" }
 
 
 [plugins]

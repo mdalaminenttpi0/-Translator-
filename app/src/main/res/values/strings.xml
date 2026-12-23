@@ -19,4 +19,12 @@
     <string name="cd_capture_photo">Capture photo of screen</string>
     <string name="cd_hero_banner">3D translucent translation prism illustration</string>
     <string name="cd_close_overlay">Close translation overlay</string>
+    <string name="notif_channel_name">Live Screen Translator</string>
+    <string name="notif_channel_desc">Persistent quick-toggle control for AA Lens screen translation</string>
+    <string name="notif_title">AA Lens Screen Translator</string>
+    <string name="notif_text_active">Live Lens Active • Tap Scan Screen or the floating orb</string>
+    <string name="notif_text_standby">Ready • Tap Turn ON to translate any app or home screen</string>
+    <string name="notif_action_turn_on">Turn ON</string>
+    <string name="notif_action_turn_off">Turn OFF</string>
+    <string name="notif_action_scan_now">Scan Screen</string>
 </resources>

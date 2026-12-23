@@ -4,7 +4,9 @@ import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.Build
 import android.speech.RecognizerIntent
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -82,7 +84,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.example.R
+import com.example.aalens.AALensLiveState
+import com.example.aalens.AALensOverlayService
 import com.example.aalens.AALensPreferences
+import com.example.aalens.ScreenCaptureAuthActivity
 import com.example.aalens.TranslatorUiState
 import com.example.data.local.TranslationHistoryEntity
 import com.example.translation.LanguageCatalog
@@ -95,6 +100,8 @@ import com.example.ui.components.Tactile3DCard
 import com.example.ui.theme.EmeraldOffline
 import com.example.ui.theme.HindSiliguriFontFamily
 import com.example.voice.VoiceState
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.material3.Switch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -145,6 +152,20 @@ fun TranslatorScreen(
             onStartVoice()
         } else {
             Toast.makeText(context, "Microphone permission is required for voice input.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    val isLiveScreenActive by AALensLiveState.isLiveActive.collectAsStateWithLifecycle()
+
+    val notifPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            AALensOverlayService.postStandbyNotification(context)
+            context.startActivity(Intent(context, ScreenCaptureAuthActivity::class.java))
+        } else {
+            Toast.makeText(context, "Notification permission lets you toggle AA Lens from anywhere.", Toast.LENGTH_SHORT).show()
+            context.startActivity(Intent(context, ScreenCaptureAuthActivity::class.java))
         }
     }
 
@@ -681,42 +702,67 @@ fun TranslatorScreen(
                 }
             }
 
-            // Cross-App Screen Translate Guide Banner
-            Surface(
-                shape = RoundedCornerShape(20.dp),
-                color = Color.Transparent,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(20.dp))
-                    .background(
-                        Brush.horizontalGradient(
-                            colors = listOf(
-                                MaterialTheme.colorScheme.primary.copy(alpha = 0.16f),
-                                MaterialTheme.colorScheme.secondary.copy(alpha = 0.16f)
-                            )
-                        )
-                    )
+            // Interactive 3D Live Screen & Notification Controller Card
+            Tactile3DCard(
+                containerColor = if (isLiveScreenActive) {
+                    MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f)
+                } else {
+                    MaterialTheme.colorScheme.surface
+                },
+                highlightColor = MaterialTheme.colorScheme.secondary.copy(alpha = 0.5f),
+                contentPadding = PaddingValues(14.dp)
             ) {
-                Row(
-                    modifier = Modifier.padding(14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.AutoAwesome,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.secondary
-                    )
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Translate Any App Screen",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onSurface
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.AutoAwesome,
+                            contentDescription = null,
+                            tint = if (isLiveScreenActive) EmeraldOffline else MaterialTheme.colorScheme.secondary
                         )
-                        Text(
-                            text = "Highlight text in any app and tap 'AA Lens Translate', or share a screenshot directly to AA Lens.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Live Screen & Home Translator",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = if (isLiveScreenActive) {
+                                    "ON • Notification button & floating orb auto-detect words on any screen."
+                                } else {
+                                    "Turn ON to add the notification button & translate your main screen or any app."
+                                },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = isLiveScreenActive,
+                            onCheckedChange = { enable ->
+                                if (enable) {
+                                    val needsNotifPerm = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                        ContextCompat.checkSelfPermission(
+                                            context,
+                                            Manifest.permission.POST_NOTIFICATIONS
+                                        ) != PackageManager.PERMISSION_GRANTED
+                                    if (needsNotifPerm) {
+                                        notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                    } else {
+                                        AALensOverlayService.postStandbyNotification(context)
+                                        context.startActivity(Intent(context, ScreenCaptureAuthActivity::class.java))
+                                    }
+                                } else {
+                                    context.startService(
+                                        Intent(context, AALensOverlayService::class.java).apply {
+                                            action = AALensOverlayService.ACTION_TURN_OFF
+                                        }
+                                    )
+                                }
+                            },
+                            modifier = Modifier.testTag("live_screen_translator_switch")
                         )
                     }
                 }
