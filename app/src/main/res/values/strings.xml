@@ -1,0 +1,22 @@
+<resources>
+    <string name="app_name">AA Lens</string>
+    <string name="action_screen_translate">AA Lens Translate</string>
+    <string name="nav_translator">Translate</string>
+    <string name="nav_screen_ocr">Screen Scan</string>
+    <string name="nav_bijoy_studio">Bijoy Lab</string>
+    <string name="nav_offline_packs">Offline</string>
+    <string name="cd_swap_languages">Swap source and target languages</string>
+    <string name="cd_voice_input">Start voice input</string>
+    <string name="cd_stop_voice">Stop listening</string>
+    <string name="cd_speak_source">Speak source text</string>
+    <string name="cd_speak_target">Speak translated text</string>
+    <string name="cd_copy_unicode">Copy Unicode text</string>
+    <string name="cd_copy_bijoy">Copy Bijoy ANSI text</string>
+    <string name="cd_save_favorite">Toggle saved phrase</string>
+    <string name="cd_clear_text">Clear text</string>
+    <string name="cd_paste_text">Paste from clipboard</string>
+    <string name="cd_pick_screenshot">Pick screenshot or image</string>
+    <string name="cd_capture_photo">Capture photo of screen</string>
+    <string name="cd_hero_banner">3D translucent translation prism illustration</string>
+    <string name="cd_close_overlay">Close translation overlay</string>
+</resources>

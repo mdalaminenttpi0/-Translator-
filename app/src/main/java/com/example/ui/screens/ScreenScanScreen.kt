@@ -1,0 +1,472 @@
+package com.example.ui.screens
+
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.CameraAlt
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.ViewInAr
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import androidx.core.content.FileProvider
+import coil.compose.AsyncImage
+import com.example.R
+import com.example.aalens.AALensPreferences
+import com.example.aalens.ScreenScanUiState
+import com.example.translation.LanguageCatalog
+import com.example.ui.components.StatusBadge3D
+import com.example.ui.components.Tactile3DButton
+import com.example.ui.components.Tactile3DCard
+import com.example.ui.theme.HindSiliguriFontFamily
+import java.io.File
+import kotlin.math.roundToInt
+
+@Composable
+fun ScreenScanScreen(
+    uiState: ScreenScanUiState,
+    preferences: AALensPreferences,
+    onImageSelected: (Uri) -> Unit,
+    onSelectBlock: (Int?) -> Unit,
+    onToggleArOverlay: (Boolean) -> Unit,
+    onSpeakText: (String, String) -> Unit,
+    onOpenInTranslator: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    var pendingCaptureUri by remember { mutableStateOf<Uri?>(null) }
+
+    val photoPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        uri?.let(onImageSelected)
+    }
+
+    val takePictureLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture()
+    ) { success ->
+        if (success) {
+            pendingCaptureUri?.let(onImageSelected)
+        }
+    }
+
+    val sourceLang = LanguageCatalog.byCode(preferences.sourceLangCode)
+    val targetLang = LanguageCatalog.byCode(preferences.targetLangCode)
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .widthIn(max = 680.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            Column {
+                Text(
+                    text = "3D Screen & Photo OCR",
+                    style = MaterialTheme.typography.headlineMedium
+                )
+                Text(
+                    text = "${sourceLang.name} -> ${targetLang.name} • Auto-decodes Bijoy ANSI text in screenshots",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            // Pick Screenshot / Camera Capture 3D Action Row
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Tactile3DButton(
+                    onClick = {
+                        photoPickerLauncher.launch(
+                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                        )
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("pick_screenshot_button")
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.PhotoLibrary,
+                            contentDescription = stringResource(R.string.cd_pick_screenshot),
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Text("Pick Screenshot", fontWeight = FontWeight.Bold)
+                    }
+                }
+
+                Tactile3DButton(
+                    onClick = {
+                        val captureDir = File(context.cacheDir, "captures").apply { mkdirs() }
+                        val photoFile = File(captureDir, "screen_${System.currentTimeMillis()}.jpg")
+                        val uri = FileProvider.getUriForFile(
+                            context,
+                            "${context.packageName}.fileprovider",
+                            photoFile
+                        )
+                        pendingCaptureUri = uri
+                        takePictureLauncher.launch(uri)
+                    },
+                    containerColor = MaterialTheme.colorScheme.secondary,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("capture_screen_button")
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.CameraAlt,
+                            contentDescription = stringResource(R.string.cd_capture_photo),
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Text("Capture Camera", fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+
+            // Hero Empty State or Live 3D AR Screenshot Viewport
+            if (uiState.selectedImageUri == null) {
+                Tactile3DCard(
+                    enableInteractiveTilt = true,
+                    contentPadding = PaddingValues(0.dp)
+                ) {
+                    Column {
+                        Image(
+                            painter = painterResource(id = R.drawable.img_hero_translator_1798031313070),
+                            contentDescription = stringResource(R.string.cd_hero_banner),
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .aspectRatio(16f / 9f)
+                        )
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = "Instant On-Device Screen Overlay",
+                                style = MaterialTheme.typography.titleLarge
+                            )
+                            Text(
+                                text = "Pick any screenshot or photo from your gallery, or share a screenshot directly from Android's screenshot preview to translate every block in 3D AR cards—even Bijoy ANSI text.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            } else {
+                val scanResult = uiState.scanResult
+                val ratio = if (scanResult != null && scanResult.imageHeight > 0) {
+                    (scanResult.imageWidth.toFloat() / scanResult.imageHeight.toFloat()).coerceIn(0.45f, 1.8f)
+                } else {
+                    0.65f
+                }
+
+                // Mode toggles
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    FilterChip(
+                        selected = uiState.showArOverlay,
+                        onClick = { onToggleArOverlay(true) },
+                        label = { Text("3D AR Overlay") },
+                        leadingIcon = { Icon(Icons.Rounded.ViewInAr, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                    )
+                    FilterChip(
+                        selected = !uiState.showArOverlay,
+                        onClick = { onToggleArOverlay(false) },
+                        label = { Text("Clean Text List") }
+                    )
+                    Spacer(modifier = Modifier.weight(1f))
+                    if (scanResult?.containsBijoyBlocks == true) {
+                        StatusBadge3D(
+                            text = "Bijoy Detected",
+                            icon = Icons.Rounded.AutoAwesome,
+                            tint = MaterialTheme.colorScheme.secondary
+                        )
+                    }
+                }
+
+                // Interactive Screenshot with AR Bounding Box Overlays
+                Tactile3DCard(contentPadding = PaddingValues(8.dp)) {
+                    BoxWithConstraints(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(ratio)
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(Color.Black.copy(alpha = 0.25f))
+                    ) {
+                        val boxWidthPx = constraints.maxWidth.toFloat()
+                        val boxHeightPx = constraints.maxHeight.toFloat()
+
+                        AsyncImage(
+                            model = uiState.selectedImageUri,
+                            contentDescription = "Selected screenshot for translation",
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxSize()
+                        )
+
+                        if (uiState.isScanning) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(Color.Black.copy(alpha = 0.45f)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    CircularProgressIndicator(color = MaterialTheme.colorScheme.secondary)
+                                    Text(
+                                        text = "Scanning & translating on-device...",
+                                        color = Color.White,
+                                        style = MaterialTheme.typography.titleMedium
+                                    )
+                                }
+                            }
+                        }
+
+                        if (!uiState.isScanning && uiState.showArOverlay && scanResult != null) {
+                            scanResult.blocks.forEach { block ->
+                                val isSelected = uiState.selectedBlockId == block.id
+                                val leftPx = (block.normalizedBounds.left * boxWidthPx).roundToInt()
+                                val topPx = (block.normalizedBounds.top * boxHeightPx).roundToInt()
+                                val widthDp = ((block.normalizedBounds.width() * maxWidth.value).coerceAtLeast(72f)).dp
+
+                                Surface(
+                                    modifier = Modifier
+                                        .offset { IntOffset(leftPx.coerceAtLeast(4), topPx.coerceAtLeast(4)) }
+                                        .widthIn(min = 72.dp, max = widthDp.coerceAtLeast(160.dp))
+                                        .clickable { onSelectBlock(block.id) },
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = if (isSelected) {
+                                        MaterialTheme.colorScheme.primary.copy(alpha = 0.92f)
+                                    } else {
+                                        Color(0xFF0F172A).copy(alpha = 0.84f)
+                                    },
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (isSelected) Color.White else MaterialTheme.colorScheme.secondary.copy(alpha = 0.7f)
+                                    ),
+                                    shadowElevation = 6.dp
+                                ) {
+                                    Text(
+                                        text = block.translatedText,
+                                        style = MaterialTheme.typography.labelMedium.copy(
+                                            fontFamily = if (targetLang.code == "bn") HindSiliguriFontFamily else MaterialTheme.typography.labelMedium.fontFamily
+                                        ),
+                                        color = Color.White,
+                                        maxLines = 3,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Error notice
+                AnimatedVisibility(visible = uiState.errorMessage != null) {
+                    Text(
+                        text = uiState.errorMessage.orEmpty(),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+
+                // Selected Block or Full Combined Extracted Translation Card
+                if (scanResult != null && scanResult.blocks.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Extracted Blocks (${scanResult.blocks.size})",
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                        TextButton(onClick = onOpenInTranslator) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Open in Translator")
+                        }
+                    }
+
+                    scanResult.blocks.forEach { block ->
+                        val isSelected = uiState.selectedBlockId == block.id
+                        Tactile3DCard(
+                            bevelDepth = if (isSelected) 6.dp else 3.dp,
+                            containerColor = if (isSelected) {
+                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)
+                            } else {
+                                MaterialTheme.colorScheme.surface
+                            },
+                            contentPadding = PaddingValues(14.dp),
+                            modifier = Modifier.clickable { onSelectBlock(block.id) }
+                        ) {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Text(
+                                            text = "Block #${block.id + 1}",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                        if (block.isBijoyEncoded) {
+                                            Text(
+                                                text = "• Bijoy Decoded",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = MaterialTheme.colorScheme.secondary
+                                            )
+                                        }
+                                    }
+
+                                    Row {
+                                        IconButton(onClick = { onSpeakText(block.translatedText, targetLang.code) }) {
+                                            Icon(
+                                                imageVector = Icons.AutoMirrored.Rounded.VolumeUp,
+                                                contentDescription = stringResource(R.string.cd_speak_target),
+                                                modifier = Modifier.size(20.dp)
+                                            )
+                                        }
+                                        IconButton(onClick = {
+                                            copyToClipboard(context, "Translated Block", block.translatedText)
+                                        }) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.ContentCopy,
+                                                contentDescription = stringResource(R.string.cd_copy_unicode),
+                                                modifier = Modifier.size(20.dp)
+                                            )
+                                        }
+                                    }
+                                }
+
+                                Text(
+                                    text = block.unicodeSourceText,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = block.translatedText,
+                                    style = MaterialTheme.typography.titleMedium.copy(
+                                        fontFamily = if (targetLang.code == "bn") HindSiliguriFontFamily else MaterialTheme.typography.titleMedium.fontFamily
+                                    ),
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                if (!block.translatedBijoyText.isNullOrBlank()) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f))
+                                            .clickable {
+                                                copyToClipboard(context, "Bijoy Block", block.translatedBijoyText)
+                                            }
+                                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = "Bijoy: ${block.translatedBijoyText}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Text(
+                                            text = "Copy",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.secondary
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(24.dp))
+        }
+    }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "AA Lens",
+  "description": "AA Lens — Modern 3D-styled offline screen and voice translator with full Bijoy ANSI and Unicode Bengali support.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
