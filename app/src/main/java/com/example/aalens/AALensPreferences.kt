@@ -20,7 +20,8 @@ data class AALensPreferences(
     val offlineOnlyMode: Boolean = false,
     val bijoyOnlyOutput: Boolean = false,
     val instantTranslateEnabled: Boolean = true,
-    val themeMode: String = "SYSTEM"
+    val themeMode: String = "SYSTEM",
+    val digitalBlurBoost: Boolean = true
 )
 
 class AALensPreferencesRepository(private val context: Context) {
@@ -33,6 +34,7 @@ class AALensPreferencesRepository(private val context: Context) {
         val BIJOY_ONLY_OUTPUT = booleanPreferencesKey("bijoy_only_output")
         val INSTANT_TRANSLATE = booleanPreferencesKey("instant_translate")
         val THEME_MODE = stringPreferencesKey("theme_mode")
+        val DIGITAL_BLUR_BOOST = booleanPreferencesKey("digital_blur_boost")
     }
 
     val preferencesFlow: Flow<AALensPreferences> = context.aaLensDataStore.data.map { prefs ->
@@ -43,7 +45,8 @@ class AALensPreferencesRepository(private val context: Context) {
             offlineOnlyMode = prefs[Keys.OFFLINE_ONLY] ?: false,
             bijoyOnlyOutput = prefs[Keys.BIJOY_ONLY_OUTPUT] ?: false,
             instantTranslateEnabled = prefs[Keys.INSTANT_TRANSLATE] ?: true,
-            themeMode = prefs[Keys.THEME_MODE] ?: "SYSTEM"
+            themeMode = prefs[Keys.THEME_MODE] ?: "SYSTEM",
+            digitalBlurBoost = prefs[Keys.DIGITAL_BLUR_BOOST] ?: true
         )
     }
 
@@ -72,5 +75,9 @@ class AALensPreferencesRepository(private val context: Context) {
 
     suspend fun setThemeMode(mode: String) {
         context.aaLensDataStore.edit { it[Keys.THEME_MODE] = mode }
+    }
+
+    suspend fun setDigitalBlurBoost(enabled: Boolean) {
+        context.aaLensDataStore.edit { it[Keys.DIGITAL_BLUR_BOOST] = enabled }
     }
 }

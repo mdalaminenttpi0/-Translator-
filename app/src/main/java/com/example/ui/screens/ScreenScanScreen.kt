@@ -361,6 +361,13 @@ fun ScreenScanScreen(
                         label = { Text("Clean Text List") }
                     )
                     Spacer(modifier = Modifier.weight(1f))
+                    if (scanResult?.usedBlurRescue == true) {
+                        StatusBadge3D(
+                            text = "Blur Boost",
+                            icon = Icons.Rounded.AutoAwesome,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
                     if (scanResult?.containsBijoyBlocks == true) {
                         StatusBadge3D(
                             text = "Bijoy Detected",

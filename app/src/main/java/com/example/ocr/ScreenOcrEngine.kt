@@ -52,7 +52,8 @@ data class ScreenScanResult(
     val combinedSourceText: String,
     val combinedTranslatedText: String,
     val combinedTranslatedBijoy: String?,
-    val containsBijoyBlocks: Boolean
+    val containsBijoyBlocks: Boolean,
+    val usedBlurRescue: Boolean = false
 )
 
 private data class CandidateOcrBlock(
@@ -91,11 +92,12 @@ class ScreenOcrEngine(
         targetCode: String,
         autoDecodeBijoy: Boolean,
         offlineOnly: Boolean,
-        autoDetectSourceLanguage: Boolean = true
+        autoDetectSourceLanguage: Boolean = true,
+        digitalBlurBoost: Boolean = true
     ): Result<ScreenScanResult> = withContext(Dispatchers.IO) {
         var decodedBitmap: Bitmap? = null
         try {
-            decodedBitmap = decodeSampledBitmap(imageUri, maxDimension = 1600)
+            decodedBitmap = decodeSampledBitmap(imageUri, maxDimension = 1800)
             val bitmap = decodedBitmap
             if (bitmap != null) {
                 val inputImage = InputImage.fromBitmap(bitmap, 0)
@@ -110,7 +112,8 @@ class ScreenOcrEngine(
                     offlineOnly = offlineOnly,
                     autoDetectSourceLanguage = autoDetectSourceLanguage,
                     scanMode = ScreenScanMode.AUTO,
-                    isAreaCrop = false
+                    isAreaCrop = false,
+                    digitalBlurBoost = digitalBlurBoost
                 )
             } else {
                 val inputImage = InputImage.fromFilePath(context, imageUri)
@@ -125,7 +128,8 @@ class ScreenOcrEngine(
                     offlineOnly = offlineOnly,
                     autoDetectSourceLanguage = autoDetectSourceLanguage,
                     scanMode = ScreenScanMode.AUTO,
-                    isAreaCrop = false
+                    isAreaCrop = false,
+                    digitalBlurBoost = digitalBlurBoost
                 )
             }
         } catch (e: Exception) {
@@ -146,7 +150,8 @@ class ScreenOcrEngine(
         offlineOnly: Boolean,
         autoDetectSourceLanguage: Boolean = true,
         scanMode: ScreenScanMode = ScreenScanMode.AUTO,
-        cropNormalizedRect: RectF? = null
+        cropNormalizedRect: RectF? = null,
+        digitalBlurBoost: Boolean = true
     ): Result<ScreenScanResult> = withContext(Dispatchers.IO) {
         var croppedBitmap: Bitmap? = null
         try {
@@ -178,7 +183,8 @@ class ScreenOcrEngine(
                 offlineOnly = offlineOnly,
                 autoDetectSourceLanguage = autoDetectSourceLanguage,
                 scanMode = scanMode,
-                isAreaCrop = isCrop
+                isAreaCrop = isCrop,
+                digitalBlurBoost = digitalBlurBoost
             )
 
             // Remap cropped normalized coordinates back onto full-screen coordinates
@@ -219,7 +225,8 @@ class ScreenOcrEngine(
         offlineOnly: Boolean,
         autoDetectSourceLanguage: Boolean,
         scanMode: ScreenScanMode,
-        isAreaCrop: Boolean
+        isAreaCrop: Boolean,
+        digitalBlurBoost: Boolean
     ): Result<ScreenScanResult> = coroutineScope {
         val recognizer = if (fallbackSourceCode == TranslateLanguage.HINDI) {
             devanagariRecognizer
@@ -232,34 +239,40 @@ class ScreenOcrEngine(
         }
         val bengaliDeferred = async {
             if (bitmap != null && scanMode != ScreenScanMode.EN_TO_BN) {
-                bengaliOcrEngine.recognizeBengaliBlocks(
+                bengaliOcrEngine.recognizeBengaliDetailed(
                     sourceBitmap = bitmap,
-                    aggressiveBlurRescue = isAreaCrop
+                    aggressiveBlurRescue = isAreaCrop,
+                    enableDigitalEnhancement = digitalBlurBoost
                 )
             } else {
-                emptyList()
+                BengaliOcrOutcome(emptyList(), false)
             }
         }
 
         val visionText = mlKitDeferred.await()
-        val bengaliBlocks = bengaliDeferred.await()
+        val bengaliOutcome = bengaliDeferred.await()
+        val bengaliBlocks = bengaliOutcome.blocks
 
         val initialMlCandidates = extractTightMlKitCandidates(visionText, imgW, imgH)
 
-        // Blurry / faint / low-contrast rescue pass for ML Kit Latin when primary recognition is sparse
-        val rescuedMlCandidates = if (bitmap != null &&
-            (initialMlCandidates.size <= 1 || (isAreaCrop && initialMlCandidates.size <= 3)) &&
-            scanMode != ScreenScanMode.BN_TO_EN
-        ) {
+        // Digital Blurry / Low-Contrast Rescue for ML Kit Latin (5x5 Gaussian Unsharp + Sauvola Fallback)
+        var mlUsedRescue = false
+        val needsMlBlurRescue = bitmap != null &&
+            digitalBlurBoost &&
+            scanMode != ScreenScanMode.BN_TO_EN &&
+            (isAreaCrop || initialMlCandidates.size <= 3 || hasFragmentedBlurryBlocks(initialMlCandidates))
+
+        val rescuedMlCandidates = if (needsMlBlurRescue && bitmap != null) {
+            mlUsedRescue = true
             val enhancedBmp = OcrImageEnhancer.enhanceForBlurryText(
                 src = bitmap,
-                minWidthForSharpness = 1280,
-                maxDimension = 1800,
-                sharpenStrength = 1.7f,
+                minWidthForSharpness = 1360,
+                maxDimension = 2048,
+                sharpenStrength = 1.75f,
                 contrastStretch = true,
                 invertIfDark = true
             )
-            try {
+            val pass1Rescued = try {
                 val enhW = enhancedBmp.width.coerceAtLeast(1)
                 val enhH = enhancedBmp.height.coerceAtLeast(1)
                 val enhancedVision = recognizer.process(InputImage.fromBitmap(enhancedBmp, 0)).await()
@@ -270,6 +283,29 @@ class ScreenOcrEngine(
                 if (enhancedBmp !== bitmap && !enhancedBmp.isRecycled) {
                     enhancedBmp.recycle()
                 }
+            }
+
+            if (pass1Rescued.isEmpty() && initialMlCandidates.isEmpty()) {
+                // Sauvola adaptive binarization rescue when severely blurry/faint
+                val sauvolaBmp = OcrImageEnhancer.enhanceAdaptiveBinarized(
+                    src = bitmap,
+                    minWidthForSharpness = 1440,
+                    maxDimension = 2048
+                )
+                try {
+                    val sW = sauvolaBmp.width.coerceAtLeast(1)
+                    val sH = sauvolaBmp.height.coerceAtLeast(1)
+                    val sVision = recognizer.process(InputImage.fromBitmap(sauvolaBmp, 0)).await()
+                    extractTightMlKitCandidates(sVision, sW, sH)
+                } catch (_: Exception) {
+                    emptyList()
+                } finally {
+                    if (sauvolaBmp !== bitmap && !sauvolaBmp.isRecycled) {
+                        sauvolaBmp.recycle()
+                    }
+                }
+            } else {
+                pass1Rescued
             }
         } else {
             emptyList()
@@ -457,7 +493,8 @@ class ScreenOcrEngine(
                 combinedSourceText = combinedSource,
                 combinedTranslatedText = combinedTranslated,
                 combinedTranslatedBijoy = combinedBijoy,
-                containsBijoyBlocks = anyBijoy
+                containsBijoyBlocks = anyBijoy,
+                usedBlurRescue = bengaliOutcome.usedRescuePass || mlUsedRescue
             )
         )
     }
@@ -542,6 +579,16 @@ class ScreenOcrEngine(
         return horizOverlap && aligned
     }
 
+    private fun hasFragmentedBlurryBlocks(candidates: List<CandidateOcrBlock>): Boolean {
+        if (candidates.isEmpty()) return true
+        val avgLen = candidates.map { it.text.length }.average()
+        val noisyCount = candidates.count { cand ->
+            val letters = cand.text.count { it.isLetter() }
+            letters.toFloat() / cand.text.length.coerceAtLeast(1) < 0.55f
+        }
+        return avgLen < 7.5 || noisyCount > candidates.size / 2
+    }
+
     private fun mergeMlKitCandidates(
         primary: List<CandidateOcrBlock>,
         rescue: List<CandidateOcrBlock>
@@ -550,11 +597,18 @@ class ScreenOcrEngine(
         if (rescue.isEmpty()) return primary
         val merged = primary.toMutableList()
         rescue.forEach { cand ->
-            val overlapsExisting = merged.any { existing ->
+            val matchIdx = merged.indexOfFirst { existing ->
                 overlapRatio(existing.normalizedBounds, cand.normalizedBounds) > 0.38f
             }
-            if (!overlapsExisting) {
+            if (matchIdx < 0) {
                 merged.add(cand)
+            } else {
+                val existing = merged[matchIdx]
+                val candLetters = cand.text.count { it.isLetterOrDigit() }
+                val existLetters = existing.text.count { it.isLetterOrDigit() }
+                if (candLetters > existLetters + 3) {
+                    merged[matchIdx] = cand
+                }
             }
         }
         return merged

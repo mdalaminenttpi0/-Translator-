@@ -412,7 +412,8 @@ class AALensViewModel(application: Application) : AndroidViewModel(application) 
                 sourceCode = prefs.sourceLangCode,
                 targetCode = prefs.targetLangCode,
                 autoDecodeBijoy = prefs.autoDecodeBijoy,
-                offlineOnly = prefs.offlineOnlyMode
+                offlineOnly = prefs.offlineOnlyMode,
+                digitalBlurBoost = prefs.digitalBlurBoost
             )
             result.onSuccess { scanResult ->
                 if (scanResult.combinedTranslatedText.isNotBlank()) {
@@ -532,6 +533,10 @@ class AALensViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setThemeMode(mode: String) {
         viewModelScope.launch { prefsRepo.setThemeMode(mode) }
+    }
+
+    fun setDigitalBlurBoost(enabled: Boolean) {
+        viewModelScope.launch { prefsRepo.setDigitalBlurBoost(enabled) }
     }
 
     override fun onCleared() {

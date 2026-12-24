@@ -60,6 +60,7 @@ fun OfflinePacksScreen(
     onSetBijoyOnlyOutput: (Boolean) -> Unit,
     onSetInstantTranslate: (Boolean) -> Unit,
     onSetThemeMode: (String) -> Unit,
+    onSetDigitalBlurBoost: (Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -158,6 +159,14 @@ fun OfflinePacksScreen(
                             }
                         }
                     }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+                    SettingToggleRow(
+                        title = "Digital Blur & Low-Contrast OCR",
+                        subtitle = "5x5 unsharp deblurring, auto-upscale, mixed light/dark polarity, & Sauvola rescue pass",
+                        checked = preferences.digitalBlurBoost,
+                        onCheckedChange = onSetDigitalBlurBoost,
+                        testTag = "toggle_digital_blur_boost"
+                    )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
                     SettingToggleRow(
                         title = "Auto-Detect Bijoy Input",

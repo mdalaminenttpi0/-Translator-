@@ -765,7 +765,8 @@ class AALensOverlayService : Service() {
                         offlineOnly = prefs.offlineOnlyMode,
                         autoDetectSourceLanguage = true,
                         scanMode = currentScanMode,
-                        cropNormalizedRect = cropNormalizedRect
+                        cropNormalizedRect = cropNormalizedRect,
+                        digitalBlurBoost = prefs.digitalBlurBoost
                     )
                 } finally {
                     if (!bitmap.isRecycled) bitmap.recycle()
@@ -978,8 +979,14 @@ class AALensOverlayService : Service() {
         val dockAtBottom = hasTopContent && !hasBottomContent
 
         val hintPill = TextView(this).apply {
-            text = "Hold any translation to see original • Tap to speak & copy"
-            setTextColor(Color.parseColor("#E2E8F0"))
+            text = if (scanResult.usedBlurRescue) {
+                "Digital Blur Boost • Hold any box for original"
+            } else {
+                "Hold any translation to see original • Tap to speak & copy"
+            }
+            setTextColor(
+                if (scanResult.usedBlurRescue) Color.parseColor("#67E8F9") else Color.parseColor("#E2E8F0")
+            )
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
             setPadding(dpToPx(12), dpToPx(4), dpToPx(12), dpToPx(4))
             background = GradientDrawable().apply {

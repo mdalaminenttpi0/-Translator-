@@ -278,7 +278,8 @@ fun AALensApp(
                                 onSetOfflineOnly = viewModel::setOfflineOnlyMode,
                                 onSetBijoyOnlyOutput = viewModel::setBijoyOnlyOutput,
                                 onSetInstantTranslate = viewModel::setInstantTranslateEnabled,
-                                onSetThemeMode = viewModel::setThemeMode
+                                onSetThemeMode = viewModel::setThemeMode,
+                                onSetDigitalBlurBoost = viewModel::setDigitalBlurBoost
                             )
                         }
                     }

@@ -17,10 +17,15 @@ data class BengaliOcrBlock(
     val confidence: Float
 )
 
+data class BengaliOcrOutcome(
+    val blocks: List<BengaliOcrBlock>,
+    val usedRescuePass: Boolean
+)
+
 /**
  * Offline on-device Bengali script OCR engine powered by Tesseract LSTM (ben.traineddata).
- * Features multi-pass contrast stretching, unsharp-mask deblurring, dark-mode inversion,
- * adaptive local binarization rescue for blurry/faint text, and tight line-to-paragraph grouping.
+ * Features multi-pass 5x5 Gaussian unsharp deblurring, percentile contrast normalization,
+ * integral-image Sauvola binarization rescue, and mixed light/dark dual-polarity scanning.
  */
 class BengaliOcrEngine(private val context: Context) {
 
@@ -65,17 +70,31 @@ class BengaliOcrEngine(private val context: Context) {
         sourceBitmap: Bitmap,
         aggressiveBlurRescue: Boolean = false
     ): List<BengaliOcrBlock> {
-        synchronized(lock) {
-            val api = ensureInitialized() ?: return emptyList()
+        return recognizeBengaliDetailed(
+            sourceBitmap = sourceBitmap,
+            aggressiveBlurRescue = aggressiveBlurRescue,
+            enableDigitalEnhancement = true
+        ).blocks
+    }
 
-            // Pass 1: Crisp contrast-normalized + unsharp-masked + auto dark-mode inverted image
+    fun recognizeBengaliDetailed(
+        sourceBitmap: Bitmap,
+        aggressiveBlurRescue: Boolean = false,
+        enableDigitalEnhancement: Boolean = true
+    ): BengaliOcrOutcome {
+        synchronized(lock) {
+            val api = ensureInitialized() ?: return BengaliOcrOutcome(emptyList(), false)
+            val wasDark = OcrImageEnhancer.analyzeBrightness(sourceBitmap).isDarkBackground
+
+            // Pass 1: Digital upscaled + 5x5 Gaussian unsharp-masked + contrast auto-leveled image
             val pass1Bitmap = OcrImageEnhancer.enhanceForBlurryText(
                 src = sourceBitmap,
-                minWidthForSharpness = 1120,
-                maxDimension = 1480,
-                sharpenStrength = 1.2f,
+                minWidthForSharpness = if (enableDigitalEnhancement) 1280 else 960,
+                maxDimension = if (enableDigitalEnhancement) 1800 else 1280,
+                sharpenStrength = if (enableDigitalEnhancement) 1.4f else 0.6f,
                 contrastStretch = true,
-                invertIfDark = true
+                invertIfDark = true,
+                forceInvertPolarity = wasDark
             )
             val pass1Blocks = try {
                 runTesseractLines(api, pass1Bitmap, minConfidence = 33f)
@@ -85,36 +104,67 @@ class BengaliOcrEngine(private val context: Context) {
                 }
             }
 
+            if (!enableDigitalEnhancement) {
+                return BengaliOcrOutcome(groupLinesIntoCohesiveBlocks(pass1Blocks), false)
+            }
+
             val avgConf = if (pass1Blocks.isNotEmpty()) {
                 pass1Blocks.map { it.confidence }.average().toFloat()
             } else {
                 0f
             }
 
-            val needsBlurRescue = aggressiveBlurRescue || pass1Blocks.isEmpty() ||
-                (pass1Blocks.size <= 2 && avgConf < 64f) ||
-                avgConf < 54f
+            val needsSauvolaRescue = aggressiveBlurRescue ||
+                pass1Blocks.size <= 2 ||
+                avgConf < 68f
 
-            val mergedLines = if (needsBlurRescue) {
-                // Pass 2: Adaptive local binarization + strong sharpening for blurry/low-contrast screens
-                val pass2Bitmap = OcrImageEnhancer.enhanceAdaptiveBinarized(
+            var usedRescue = false
+            var workingLines = pass1Blocks
+
+            if (needsSauvolaRescue) {
+                usedRescue = true
+                // Pass 2: Sauvola local-variance adaptive binarization rescue for blurry/faint text
+                val sauvolaBitmap = OcrImageEnhancer.enhanceAdaptiveBinarized(
                     src = sourceBitmap,
-                    minWidthForSharpness = 1200,
-                    maxDimension = 1520
+                    minWidthForSharpness = 1440,
+                    maxDimension = 1920,
+                    forceInvertPolarity = wasDark
                 )
-                val pass2Blocks = try {
-                    runTesseractLines(api, pass2Bitmap, minConfidence = 28f)
+                val sauvolaBlocks = try {
+                    runTesseractLines(api, sauvolaBitmap, minConfidence = 28f)
                 } finally {
-                    if (pass2Bitmap !== sourceBitmap && !pass2Bitmap.isRecycled) {
-                        pass2Bitmap.recycle()
+                    if (sauvolaBitmap !== sourceBitmap && !sauvolaBitmap.isRecycled) {
+                        sauvolaBitmap.recycle()
                     }
                 }
-                mergeLinePasses(pass1Blocks, pass2Blocks)
-            } else {
-                pass1Blocks
+                workingLines = mergeLinePasses(workingLines, sauvolaBlocks)
             }
 
-            return groupLinesIntoCohesiveBlocks(mergedLines)
+            // Pass 3: Opposite-polarity rescue for mixed light/dark screens (e.g. dark banner on white screen)
+            if (aggressiveBlurRescue || workingLines.size <= 3) {
+                val oppBitmap = OcrImageEnhancer.enhanceAdaptiveBinarized(
+                    src = sourceBitmap,
+                    minWidthForSharpness = 1280,
+                    maxDimension = 1760,
+                    forceInvertPolarity = !wasDark
+                )
+                val oppBlocks = try {
+                    runTesseractLines(api, oppBitmap, minConfidence = 36f)
+                } finally {
+                    if (oppBitmap !== sourceBitmap && !oppBitmap.isRecycled) {
+                        oppBitmap.recycle()
+                    }
+                }
+                if (oppBlocks.isNotEmpty()) {
+                    usedRescue = true
+                    workingLines = mergeLinePasses(workingLines, oppBlocks)
+                }
+            }
+
+            return BengaliOcrOutcome(
+                blocks = groupLinesIntoCohesiveBlocks(workingLines),
+                usedRescuePass = usedRescue
+            )
         }
     }
 
@@ -143,7 +193,10 @@ class BengaliOcrEngine(private val context: Context) {
                     val conf = iterator.confidence(level)
                     if (raw.isNotEmpty() && conf >= minConfidence && BijoyConverter.containsBengaliUnicode(raw)) {
                         val clean = cleanBengaliOcrText(raw)
-                        if (clean.length >= 2 && BijoyConverter.containsBengaliUnicode(clean)) {
+                        if (clean.length >= 2 &&
+                            BijoyConverter.containsBengaliUnicode(clean) &&
+                            bengaliQualityRatio(clean) >= 0.45f
+                        ) {
                             val box = iterator.getBoundingRect(level)
                             if (box != null && box.width() > 4 && box.height() > 4) {
                                 lines.add(
@@ -183,15 +236,13 @@ class BengaliOcrEngine(private val context: Context) {
         val combined = primary.toMutableList()
         rescue.forEach { cand ->
             val matchIndex = combined.indexOfFirst { existing ->
-                rectOverlapRatio(existing.normalizedBounds, cand.normalizedBounds) > 0.45f
+                rectOverlapRatio(existing.normalizedBounds, cand.normalizedBounds) > 0.42f
             }
             if (matchIndex < 0) {
                 combined.add(cand)
             } else {
                 val existing = combined[matchIndex]
-                val candBetter = cand.confidence > existing.confidence + 6f ||
-                    (cand.text.length > existing.text.length + 3 && cand.confidence >= existing.confidence - 4f)
-                if (candBetter) {
+                if (scoreBlock(cand) > scoreBlock(existing) + 4f) {
                     combined[matchIndex] = cand
                 }
             }
@@ -199,10 +250,21 @@ class BengaliOcrEngine(private val context: Context) {
         return combined
     }
 
-    /**
-     * Groups tightly stacked Bengali lines belonging to the same paragraph so translations
-     * stay grammatically fluent while bounding boxes align accurately to on-screen text.
-     */
+    private fun scoreBlock(block: BengaliOcrBlock): Float {
+        val ratio = bengaliQualityRatio(block.text)
+        val lengthBonus = min(block.text.length, 32) * 0.25f
+        return block.confidence + ratio * 20f + lengthBonus
+    }
+
+    private fun bengaliQualityRatio(text: String): Float {
+        val nonSpace = text.filter { !it.isWhitespace() }
+        if (nonSpace.isEmpty()) return 0f
+        val validCount = nonSpace.count { ch ->
+            ch in '\u0980'..'\u09FF' || ch.isLetterOrDigit()
+        }
+        return validCount.toFloat() / nonSpace.length.toFloat()
+    }
+
     private fun groupLinesIntoCohesiveBlocks(lines: List<BengaliOcrBlock>): List<BengaliOcrBlock> {
         if (lines.size <= 1) return lines
         val sorted = lines.sortedWith(compareBy({ it.normalizedBounds.top }, { it.normalizedBounds.left }))
