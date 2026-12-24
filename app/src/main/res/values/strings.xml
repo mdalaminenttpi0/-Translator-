@@ -29,4 +29,8 @@
     <string name="notif_action_scan_now">Scan Screen</string>
     <string name="tile_subtitle_active">ON • Tap to turn off</string>
     <string name="tile_subtitle_inactive">Tap to activate</string>
+    <string name="action_google_lens">Google Lens</string>
+    <string name="cd_open_google_lens">Open image in Google Lens</string>
+    <string name="lens_not_detected_title">Language or text not detected locally</string>
+    <string name="lens_not_detected_subtitle">Try Google Lens to detect blurry, stylized, or unsupported text.</string>
 </resources>

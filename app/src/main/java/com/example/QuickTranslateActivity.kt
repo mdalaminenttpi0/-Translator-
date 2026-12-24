@@ -48,6 +48,7 @@ import androidx.compose.ui.unit.dp
 import com.example.aalens.AALensPreferencesRepository
 import com.example.bijoy.BijoyConverter
 import com.example.translation.LanguageCatalog
+import com.example.translation.LanguageDetectionHelper
 import com.example.translation.OfflineTranslatorManager
 import com.example.translation.TranslationOutcome
 import com.example.ui.components.StatusBadge3D
@@ -102,11 +103,19 @@ class QuickTranslateActivity : ComponentActivity() {
                     val prefs = prefsRepo.preferencesFlow.first()
                     bijoyOnlyOutput = prefs.bijoyOnlyOutput
                     val isBijoy = prefs.autoDecodeBijoy && BijoyConverter.isLikelyBijoyAnsi(selectedText)
-                    val detectedBn = isBijoy || BijoyConverter.containsBengaliUnicode(selectedText)
+                    val detectedSource = LanguageDetectionHelper.detectLanguage(
+                        text = selectedText,
+                        autoDecodeBijoy = prefs.autoDecodeBijoy,
+                        fallback = prefs.sourceLangCode
+                    )
 
                     // Smart directional routing for screen selection
-                    sourceCode = if (detectedBn) "bn" else prefs.sourceLangCode
-                    targetCode = if (detectedBn && prefs.targetLangCode == "bn") "en" else prefs.targetLangCode
+                    sourceCode = detectedSource
+                    targetCode = if (detectedSource == prefs.targetLangCode) {
+                        if (detectedSource == "bn") "en" else "bn"
+                    } else {
+                        prefs.targetLangCode
+                    }
 
                     if (isBijoy) {
                         decodedBijoy = BijoyConverter.bijoyToUnicode(selectedText)

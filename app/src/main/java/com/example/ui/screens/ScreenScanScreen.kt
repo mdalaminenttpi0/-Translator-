@@ -35,12 +35,14 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CameraAlt
+import androidx.compose.material.icons.rounded.CenterFocusStrong
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.ViewInAr
@@ -56,6 +58,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -81,7 +84,9 @@ import com.example.aalens.AALensOverlayService
 import com.example.aalens.AALensPreferences
 import com.example.aalens.ScreenCaptureAuthActivity
 import com.example.aalens.ScreenScanUiState
+import com.example.ocr.GoogleLensHelper
 import com.example.translation.LanguageCatalog
+import kotlinx.coroutines.launch
 import com.example.ui.components.StatusBadge3D
 import com.example.ui.components.Tactile3DButton
 import com.example.ui.components.Tactile3DCard
@@ -95,6 +100,7 @@ fun ScreenScanScreen(
     uiState: ScreenScanUiState,
     preferences: AALensPreferences,
     onImageSelected: (Uri) -> Unit,
+    onDeepLensScan: (Uri) -> Unit,
     onSelectBlock: (Int?) -> Unit,
     onToggleArOverlay: (Boolean) -> Unit,
     onSpeakText: (String, String) -> Unit,
@@ -102,7 +108,26 @@ fun ScreenScanScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
     var pendingCaptureUri by remember { mutableStateOf<Uri?>(null) }
+
+    val openCurrentImageInGoogleLens: () -> Unit = {
+        val uri = uiState.selectedImageUri
+        if (uri != null) {
+            coroutineScope.launch {
+                val shareUri = GoogleLensHelper.prepareShareableUriFromSource(context, uri) ?: uri
+                val launched = GoogleLensHelper.openUriInGoogleLens(context, shareUri)
+                if (!launched) {
+                    Toast.makeText(
+                        context,
+                        "Google Lens app not installed • Running built-in Deep Lens Scan",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    onDeepLensScan(uri)
+                }
+            }
+        }
+    }
 
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
@@ -345,8 +370,10 @@ fun ScreenScanScreen(
 
                 // Mode toggles
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     FilterChip(
@@ -360,7 +387,19 @@ fun ScreenScanScreen(
                         onClick = { onToggleArOverlay(false) },
                         label = { Text("Clean Text List") }
                     )
-                    Spacer(modifier = Modifier.weight(1f))
+                    FilterChip(
+                        selected = false,
+                        onClick = openCurrentImageInGoogleLens,
+                        label = { Text(stringResource(R.string.action_google_lens)) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.CenterFocusStrong,
+                                contentDescription = stringResource(R.string.cd_open_google_lens),
+                                modifier = Modifier.size(16.dp)
+                            )
+                        },
+                        modifier = Modifier.testTag("open_google_lens_chip")
+                    )
                     if (scanResult?.usedBlurRescue == true) {
                         StatusBadge3D(
                             text = "Blur Boost",
@@ -507,13 +546,37 @@ fun ScreenScanScreen(
                     }
                 }
 
-                // Error notice
+                // Error / Google Lens fallback notice
                 AnimatedVisibility(visible = uiState.errorMessage != null) {
-                    Text(
-                        text = uiState.errorMessage.orEmpty(),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.error
-                    )
+                    Tactile3DCard(
+                        containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.35f),
+                        contentPadding = PaddingValues(14.dp)
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text(
+                                text = uiState.errorMessage.orEmpty(),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                            Tactile3DButton(
+                                onClick = openCurrentImageInGoogleLens,
+                                containerColor = MaterialTheme.colorScheme.secondary,
+                                modifier = Modifier.testTag("fallback_google_lens_button")
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.CenterFocusStrong,
+                                        contentDescription = stringResource(R.string.cd_open_google_lens),
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text("Detect with Google Lens", fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                    }
                 }
 
                 // Selected Block or Full Combined Extracted Translation Card

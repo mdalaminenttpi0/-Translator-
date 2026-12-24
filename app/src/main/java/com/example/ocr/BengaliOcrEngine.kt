@@ -97,7 +97,7 @@ class BengaliOcrEngine(private val context: Context) {
                 forceInvertPolarity = wasDark
             )
             val pass1Blocks = try {
-                runTesseractLines(api, pass1Bitmap, minConfidence = 33f)
+                runTesseractLines(api, pass1Bitmap, minConfidence = 46f)
             } finally {
                 if (pass1Bitmap !== sourceBitmap && !pass1Bitmap.isRecycled) {
                     pass1Bitmap.recycle()
@@ -115,8 +115,8 @@ class BengaliOcrEngine(private val context: Context) {
             }
 
             val needsSauvolaRescue = aggressiveBlurRescue ||
-                pass1Blocks.size <= 2 ||
-                avgConf < 68f
+                pass1Blocks.isEmpty() ||
+                avgConf < 65f
 
             var usedRescue = false
             var workingLines = pass1Blocks
@@ -131,7 +131,7 @@ class BengaliOcrEngine(private val context: Context) {
                     forceInvertPolarity = wasDark
                 )
                 val sauvolaBlocks = try {
-                    runTesseractLines(api, sauvolaBitmap, minConfidence = 28f)
+                    runTesseractLines(api, sauvolaBitmap, minConfidence = 48f)
                 } finally {
                     if (sauvolaBitmap !== sourceBitmap && !sauvolaBitmap.isRecycled) {
                         sauvolaBitmap.recycle()
@@ -140,8 +140,8 @@ class BengaliOcrEngine(private val context: Context) {
                 workingLines = mergeLinePasses(workingLines, sauvolaBlocks)
             }
 
-            // Pass 3: Opposite-polarity rescue for mixed light/dark screens (e.g. dark banner on white screen)
-            if (aggressiveBlurRescue || workingLines.size <= 3) {
+            // Pass 3: Opposite-polarity rescue only for cropped area or when earlier passes found zero Bengali lines
+            if (aggressiveBlurRescue || workingLines.isEmpty()) {
                 val oppBitmap = OcrImageEnhancer.enhanceAdaptiveBinarized(
                     src = sourceBitmap,
                     minWidthForSharpness = 1280,
@@ -149,7 +149,7 @@ class BengaliOcrEngine(private val context: Context) {
                     forceInvertPolarity = !wasDark
                 )
                 val oppBlocks = try {
-                    runTesseractLines(api, oppBitmap, minConfidence = 36f)
+                    runTesseractLines(api, oppBitmap, minConfidence = 58f)
                 } finally {
                     if (oppBitmap !== sourceBitmap && !oppBitmap.isRecycled) {
                         oppBitmap.recycle()
@@ -193,9 +193,14 @@ class BengaliOcrEngine(private val context: Context) {
                     val conf = iterator.confidence(level)
                     if (raw.isNotEmpty() && conf >= minConfidence && BijoyConverter.containsBengaliUnicode(raw)) {
                         val clean = cleanBengaliOcrText(raw)
+                        val bengaliLetters = clean.count { it in '\u0985'..'\u09DF' || it == '\u09CE' }
+                        val digits = clean.count { it.isDigit() || it in '\u09E6'..'\u09EF' }
+                        val asciiLetters = clean.count { it in 'A'..'Z' || it in 'a'..'z' }
                         if (clean.length >= 2 &&
-                            BijoyConverter.containsBengaliUnicode(clean) &&
-                            bengaliQualityRatio(clean) >= 0.45f
+                            bengaliLetters >= 2 &&
+                            bengaliLetters > digits &&
+                            bengaliLetters >= asciiLetters &&
+                            bengaliQualityRatio(clean) >= 0.56f
                         ) {
                             val box = iterator.getBoundingRect(level)
                             if (box != null && box.width() > 4 && box.height() > 4) {
@@ -260,7 +265,7 @@ class BengaliOcrEngine(private val context: Context) {
         val nonSpace = text.filter { !it.isWhitespace() }
         if (nonSpace.isEmpty()) return 0f
         val validCount = nonSpace.count { ch ->
-            ch in '\u0980'..'\u09FF' || ch.isLetterOrDigit()
+            ch in '\u0980'..'\u09FF' && ch !in '\u09E6'..'\u09EF'
         }
         return validCount.toFloat() / nonSpace.length.toFloat()
     }

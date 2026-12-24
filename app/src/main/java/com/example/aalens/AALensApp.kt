@@ -243,7 +243,8 @@ fun AALensApp(
                             ScreenScanScreen(
                                 uiState = screenScanState,
                                 preferences = preferences,
-                                onImageSelected = viewModel::scanScreenImage,
+                                onImageSelected = { uri -> viewModel.scanScreenImage(uri, deepLensMode = false) },
+                                onDeepLensScan = { uri -> viewModel.scanScreenImage(uri, deepLensMode = true) },
                                 onSelectBlock = viewModel::selectScannedBlock,
                                 onToggleArOverlay = viewModel::toggleArOverlay,
                                 onSpeakText = viewModel::speakCustomText,

@@ -27,6 +27,7 @@ import android.hardware.display.VirtualDisplay
 import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
@@ -50,6 +51,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.res.ResourcesCompat
 import com.example.MainActivity
 import com.example.R
+import com.example.ocr.GoogleLensHelper
 import com.example.ocr.ScreenOcrEngine
 import com.example.ocr.ScreenScanMode
 import com.example.ocr.ScreenScanResult
@@ -66,6 +68,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.max
@@ -125,6 +128,7 @@ class AALensOverlayService : Service() {
     private var currentScanMode: ScreenScanMode = ScreenScanMode.AUTO
     private var useReaderListMode: Boolean = false
     private var lastCropRect: RectF? = null
+    private var lastCapturedLensUri: Uri? = null
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
@@ -724,7 +728,10 @@ class AALensOverlayService : Service() {
         runCatching { windowManager.addView(root, params) }
     }
 
-    private fun captureAndTranslateCurrentScreen(cropNormalizedRect: RectF? = lastCropRect) {
+    private fun captureAndTranslateCurrentScreen(
+        cropNormalizedRect: RectF? = lastCropRect,
+        deepLensMode: Boolean = false
+    ) {
         val projection = mediaProjection
         if (projection == null) {
             val authIntent = Intent(this, ScreenCaptureAuthActivity::class.java).apply {
@@ -756,8 +763,9 @@ class AALensOverlayService : Service() {
             showScanningBanner()
             serviceScope.launch {
                 val prefs = prefsRepo.preferencesFlow.first()
+                var savedLensUri: Uri? = null
                 val result = try {
-                    ocrEngine.scanBitmapAndTranslate(
+                    val scanOutcome = ocrEngine.scanBitmapAndTranslate(
                         bitmap = bitmap,
                         sourceCode = prefs.sourceLangCode,
                         targetCode = prefs.targetLangCode,
@@ -766,21 +774,29 @@ class AALensOverlayService : Service() {
                         autoDetectSourceLanguage = true,
                         scanMode = currentScanMode,
                         cropNormalizedRect = cropNormalizedRect,
-                        digitalBlurBoost = prefs.digitalBlurBoost
+                        digitalBlurBoost = prefs.digitalBlurBoost,
+                        deepLensMode = deepLensMode
                     )
+                    savedLensUri = withContext(Dispatchers.IO) {
+                        GoogleLensHelper.saveBitmapForLens(
+                            context = this@AALensOverlayService,
+                            bitmap = bitmap,
+                            cropNormalizedRect = cropNormalizedRect
+                        )
+                    }
+                    scanOutcome
                 } finally {
                     if (!bitmap.isRecycled) bitmap.recycle()
+                }
+                if (savedLensUri != null) {
+                    lastCapturedLensUri = savedLensUri
                 }
                 hideScanningBanner()
                 AALensLiveState.setScanning(false)
 
                 result.onSuccess { scanResult ->
                     if (scanResult.blocks.isEmpty()) {
-                        Toast.makeText(
-                            this@AALensOverlayService,
-                            "No readable Bangla or English text detected here.",
-                            Toast.LENGTH_SHORT
-                        ).show()
+                        showNotDetectedFallbackOverlay(lastCapturedLensUri)
                     } else {
                         showTranslatedOverlayCards(
                             scanResult = scanResult,
@@ -789,11 +805,15 @@ class AALensOverlayService : Service() {
                         )
                     }
                 }.onFailure { err ->
-                    Toast.makeText(
-                        this@AALensOverlayService,
-                        err.localizedMessage ?: "Screen translation failed.",
-                        Toast.LENGTH_SHORT
-                    ).show()
+                    if (lastCapturedLensUri != null) {
+                        showNotDetectedFallbackOverlay(lastCapturedLensUri)
+                    } else {
+                        Toast.makeText(
+                            this@AALensOverlayService,
+                            err.localizedMessage ?: "Screen translation failed.",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
                 }
             }
         }
@@ -882,30 +902,51 @@ class AALensOverlayService : Service() {
         val areaBtn = TextView(this).apply {
             text = "Area"
             setTextColor(Color.parseColor("#38BDF8"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             setTypeface(typeface, Typeface.BOLD)
-            setPadding(dpToPx(8), dpToPx(6), dpToPx(8), dpToPx(6))
+            setPadding(dpToPx(6), dpToPx(6), dpToPx(6), dpToPx(6))
             setOnClickListener { showAreaSelectorOverlay() }
         }
 
         val viewModeBtn = TextView(this).apply {
             text = if (useReaderListMode) "AR" else "List"
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             setTypeface(typeface, Typeface.BOLD)
-            setPadding(dpToPx(8), dpToPx(6), dpToPx(8), dpToPx(6))
+            setPadding(dpToPx(6), dpToPx(6), dpToPx(6), dpToPx(6))
             setOnClickListener {
                 useReaderListMode = !useReaderListMode
                 showTranslatedOverlayCards(scanResult, targetLangCode, bijoyOnlyOutput)
             }
         }
 
+        val lensBtn = TextView(this).apply {
+            text = "Lens"
+            setTextColor(Color.parseColor("#60A5FA"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(dpToPx(6), dpToPx(6), dpToPx(6), dpToPx(6))
+            setOnClickListener {
+                val uri = lastCapturedLensUri
+                removeResultsOverlay()
+                val launched = uri != null && GoogleLensHelper.openUriInGoogleLens(this@AALensOverlayService, uri)
+                if (!launched) {
+                    Toast.makeText(
+                        this@AALensOverlayService,
+                        "Google Lens app not installed • Running built-in Deep Lens Scan",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    captureAndTranslateCurrentScreen(lastCropRect, deepLensMode = true)
+                }
+            }
+        }
+
         val copyAllBtn = TextView(this).apply {
             text = "Copy"
             setTextColor(Color.parseColor("#34D399"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             setTypeface(typeface, Typeface.BOLD)
-            setPadding(dpToPx(8), dpToPx(6), dpToPx(8), dpToPx(6))
+            setPadding(dpToPx(6), dpToPx(6), dpToPx(6), dpToPx(6))
             setOnClickListener {
                 val allText = scanResult.blocks.joinToString("\n") { block ->
                     if (bijoyOnlyOutput && !block.translatedBijoyText.isNullOrBlank()) {
@@ -927,9 +968,9 @@ class AALensOverlayService : Service() {
         val rescanBtn = TextView(this).apply {
             text = "Scan"
             setTextColor(Color.parseColor("#22D3EE"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             setTypeface(typeface, Typeface.BOLD)
-            setPadding(dpToPx(8), dpToPx(6), dpToPx(8), dpToPx(6))
+            setPadding(dpToPx(6), dpToPx(6), dpToPx(6), dpToPx(6))
             setOnClickListener {
                 lastCropRect = null
                 captureAndTranslateCurrentScreen(null)
@@ -939,9 +980,9 @@ class AALensOverlayService : Service() {
         val speakAllBtn = TextView(this).apply {
             text = "Speak"
             setTextColor(Color.parseColor("#A78BFA"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             setTypeface(typeface, Typeface.BOLD)
-            setPadding(dpToPx(7), dpToPx(6), dpToPx(7), dpToPx(6))
+            setPadding(dpToPx(6), dpToPx(6), dpToPx(6), dpToPx(6))
             setOnClickListener {
                 val combined = scanResult.blocks.joinToString(". ") { it.translatedText }
                 val firstOutBn = scanResult.blocks.firstOrNull()?.let { b ->
@@ -961,7 +1002,7 @@ class AALensOverlayService : Service() {
             setTextColor(Color.parseColor("#FB7185"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             setTypeface(typeface, Typeface.BOLD)
-            setPadding(dpToPx(8), dpToPx(6), dpToPx(6), dpToPx(6))
+            setPadding(dpToPx(6), dpToPx(6), dpToPx(5), dpToPx(6))
             setOnClickListener { removeResultsOverlay() }
         }
 
@@ -969,6 +1010,7 @@ class AALensOverlayService : Service() {
         controlBar.addView(spacer)
         controlBar.addView(areaBtn)
         controlBar.addView(viewModeBtn)
+        controlBar.addView(lensBtn)
         controlBar.addView(speakAllBtn)
         controlBar.addView(copyAllBtn)
         controlBar.addView(rescanBtn)
@@ -1105,6 +1147,134 @@ class AALensOverlayService : Service() {
 
         root.addView(controlBar, barParams)
         root.addView(hintPill, hintParams)
+
+        val overlayParams = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            overlayWindowType(),
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+
+        overlayResultsView = root
+        runCatching { windowManager.addView(root, overlayParams) }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun showNotDetectedFallbackOverlay(lensUri: Uri?) {
+        if (!Settings.canDrawOverlays(this)) {
+            if (lensUri != null) {
+                GoogleLensHelper.openUriInGoogleLens(this, lensUri)
+            } else {
+                Toast.makeText(this, "Language or text not detected.", Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+        removeResultsOverlay()
+
+        val root = FrameLayout(this).apply {
+            setBackgroundColor(Color.argb(95, 6, 10, 26))
+            setOnClickListener { removeResultsOverlay() }
+        }
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dpToPx(18), dpToPx(16), dpToPx(18), dpToPx(16))
+            background = GradientDrawable().apply {
+                setColor(Color.argb(246, 15, 23, 42))
+                cornerRadius = dpToPx(20).toFloat()
+                setStroke(dpToPx(1), Color.parseColor("#38BDF8"))
+            }
+            elevation = dpToPx(14).toFloat()
+            isClickable = true
+        }
+
+        val titleView = TextView(this).apply {
+            text = getString(R.string.lens_not_detected_title)
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTypeface(typeface, Typeface.BOLD)
+        }
+
+        val subtitleView = TextView(this).apply {
+            text = getString(R.string.lens_not_detected_subtitle)
+            setTextColor(Color.parseColor("#CBD5E1"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setPadding(0, dpToPx(6), 0, dpToPx(14))
+        }
+
+        val actionsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        val openLensBtn = TextView(this).apply {
+            text = getString(R.string.action_google_lens)
+            setTextColor(Color.parseColor("#0F172A"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(dpToPx(16), dpToPx(10), dpToPx(16), dpToPx(10))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#38BDF8"))
+                cornerRadius = dpToPx(14).toFloat()
+            }
+            setOnClickListener {
+                removeResultsOverlay()
+                val launched = lensUri != null && GoogleLensHelper.openUriInGoogleLens(this@AALensOverlayService, lensUri)
+                if (!launched) {
+                    Toast.makeText(
+                        this@AALensOverlayService,
+                        "Google Lens app not installed • Running built-in Deep Lens Scan",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    captureAndTranslateCurrentScreen(lastCropRect, deepLensMode = true)
+                }
+            }
+        }
+
+        val cropBtn = TextView(this).apply {
+            text = "Crop Area"
+            setTextColor(Color.parseColor("#34D399"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(dpToPx(14), dpToPx(10), dpToPx(14), dpToPx(10))
+            setOnClickListener { showAreaSelectorOverlay() }
+        }
+
+        val spacer = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+        }
+
+        val dismissBtn = TextView(this).apply {
+            text = "✕"
+            setTextColor(Color.parseColor("#FB7185"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(dpToPx(10), dpToPx(8), dpToPx(8), dpToPx(8))
+            setOnClickListener { removeResultsOverlay() }
+        }
+
+        actionsRow.addView(openLensBtn)
+        actionsRow.addView(cropBtn)
+        actionsRow.addView(spacer)
+        actionsRow.addView(dismissBtn)
+
+        card.addView(titleView)
+        card.addView(subtitleView)
+        card.addView(actionsRow)
+
+        val cardParams = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            setMargins(dpToPx(16), 0, dpToPx(16), dpToPx(44))
+        }
+        root.addView(card, cardParams)
 
         val overlayParams = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,

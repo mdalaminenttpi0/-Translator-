@@ -14,6 +14,7 @@ import com.example.data.local.TranslationHistoryEntity
 import com.example.ocr.ScreenOcrEngine
 import com.example.ocr.ScreenScanResult
 import com.example.translation.LanguageCatalog
+import com.example.translation.LanguageDetectionHelper
 import com.example.translation.OfflineTranslatorManager
 import com.example.translation.TranslationOutcome
 import com.example.voice.TtsManager
@@ -168,23 +169,30 @@ class AALensViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
         val prefs = preferences.value
-        val isBanglaInput = BijoyConverter.containsBengaliUnicode(raw) ||
-            (prefs.autoDecodeBijoy && BijoyConverter.isLikelyBijoyAnsi(raw))
-
-        val effectiveSource: String
-        val effectiveTarget: String
-        if (isBanglaInput && prefs.sourceLangCode != "bn") {
-            effectiveSource = "bn"
-            effectiveTarget = if (prefs.targetLangCode == "bn") "en" else prefs.targetLangCode
-        } else if (!isBanglaInput && prefs.sourceLangCode == "bn" && raw.any { it in 'A'..'Z' || it in 'a'..'z' }) {
-            effectiveSource = "en"
-            effectiveTarget = if (prefs.targetLangCode == "en") "bn" else prefs.targetLangCode
-        } else {
-            effectiveSource = prefs.sourceLangCode
-            effectiveTarget = prefs.targetLangCode
-        }
-
         viewModelScope.launch {
+            val detectedSource = LanguageDetectionHelper.detectLanguage(
+                text = raw,
+                autoDecodeBijoy = prefs.autoDecodeBijoy,
+                fallback = prefs.sourceLangCode
+            )
+            val catalogCodes = LanguageCatalog.languages.map { it.code }.toSet()
+            val effectiveSource = if (detectedSource in catalogCodes) {
+                detectedSource
+            } else {
+                prefs.sourceLangCode
+            }
+            val effectiveTarget = if (effectiveSource == prefs.targetLangCode) {
+                if (prefs.sourceLangCode != effectiveSource) {
+                    prefs.sourceLangCode
+                } else if (effectiveSource == "bn") {
+                    "en"
+                } else {
+                    "bn"
+                }
+            } else {
+                prefs.targetLangCode
+            }
+
             if (effectiveSource != prefs.sourceLangCode || effectiveTarget != prefs.targetLangCode) {
                 prefsRepo.updateLanguages(effectiveSource, effectiveTarget)
             }
@@ -395,7 +403,7 @@ class AALensViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun scanScreenImage(uri: Uri) {
+    fun scanScreenImage(uri: Uri, deepLensMode: Boolean = false) {
         val prefs = preferences.value
         viewModelScope.launch {
             _screenScanState.update {
@@ -413,7 +421,8 @@ class AALensViewModel(application: Application) : AndroidViewModel(application) 
                 targetCode = prefs.targetLangCode,
                 autoDecodeBijoy = prefs.autoDecodeBijoy,
                 offlineOnly = prefs.offlineOnlyMode,
-                digitalBlurBoost = prefs.digitalBlurBoost
+                digitalBlurBoost = prefs.digitalBlurBoost,
+                deepLensMode = deepLensMode
             )
             result.onSuccess { scanResult ->
                 if (scanResult.combinedTranslatedText.isNotBlank()) {
@@ -435,7 +444,11 @@ class AALensViewModel(application: Application) : AndroidViewModel(application) 
                         isScanning = false,
                         scanResult = scanResult,
                         selectedBlockId = scanResult.blocks.firstOrNull()?.id,
-                        errorMessage = if (scanResult.blocks.isEmpty()) "No text blocks detected on this screen image." else null
+                        errorMessage = if (scanResult.blocks.isEmpty()) {
+                            "No readable text detected. Try cropping a clearer region or opening Google Lens."
+                        } else {
+                            null
+                        }
                     )
                 }
             }.onFailure { err ->

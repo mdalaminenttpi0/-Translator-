@@ -34,13 +34,7 @@ sealed interface TranslationOutcome {
  */
 class OfflineTranslatorManager {
 
-    private val modelManager = RemoteModelManager.getInstance()
-    private val activeTranslators = ConcurrentHashMap<Pair<String, String>, Translator>()
-
-    private val _downloadedModels = MutableStateFlow<Set<String>>(emptySet())
     val downloadedModels: StateFlow<Set<String>> = _downloadedModels.asStateFlow()
-
-    private val _downloadingModels = MutableStateFlow<Set<String>>(emptySet())
     val downloadingModels: StateFlow<Set<String>> = _downloadingModels.asStateFlow()
 
     suspend fun refreshDownloadedModels() {
@@ -216,7 +210,14 @@ class OfflineTranslatorManager {
     }
 
     fun release() {
-        activeTranslators.values.forEach { runCatching { it.close() } }
-        activeTranslators.clear()
+        // Shared translator pool stays warm across ViewModel, Service, and QuickTranslateActivity;
+        // explicit model deletion in deleteModel() closes removed translators safely.
+    }
+
+    companion object {
+        private val modelManager: RemoteModelManager by lazy { RemoteModelManager.getInstance() }
+        private val activeTranslators = ConcurrentHashMap<Pair<String, String>, Translator>()
+        private val _downloadedModels = MutableStateFlow<Set<String>>(emptySet())
+        private val _downloadingModels = MutableStateFlow<Set<String>>(emptySet())
     }
 }

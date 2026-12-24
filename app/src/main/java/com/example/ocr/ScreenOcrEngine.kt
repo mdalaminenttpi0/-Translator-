@@ -7,9 +7,9 @@ import android.graphics.Color
 import android.graphics.RectF
 import android.net.Uri
 import com.example.bijoy.BijoyConverter
+import com.example.translation.LanguageDetectionHelper
 import com.example.translation.OfflineTranslatorManager
 import com.example.translation.TranslationOutcome
-import com.google.mlkit.nl.languageid.LanguageIdentification
 import com.google.mlkit.nl.translate.TranslateLanguage
 import com.google.mlkit.nl.translate.Translator
 import com.google.mlkit.vision.common.InputImage
@@ -74,18 +74,6 @@ class ScreenOcrEngine(
 ) {
     private val bengaliOcrEngine = BengaliOcrEngine(context)
 
-    private val latinRecognizer by lazy {
-        TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
-    }
-
-    private val devanagariRecognizer by lazy {
-        TextRecognition.getClient(DevanagariTextRecognizerOptions.Builder().build())
-    }
-
-    private val languageIdentifier by lazy {
-        LanguageIdentification.getClient()
-    }
-
     suspend fun scanAndTranslate(
         imageUri: Uri,
         sourceCode: String,
@@ -93,11 +81,12 @@ class ScreenOcrEngine(
         autoDecodeBijoy: Boolean,
         offlineOnly: Boolean,
         autoDetectSourceLanguage: Boolean = true,
-        digitalBlurBoost: Boolean = true
+        digitalBlurBoost: Boolean = true,
+        deepLensMode: Boolean = false
     ): Result<ScreenScanResult> = withContext(Dispatchers.IO) {
         var decodedBitmap: Bitmap? = null
         try {
-            decodedBitmap = decodeSampledBitmap(imageUri, maxDimension = 1800)
+            decodedBitmap = decodeSampledBitmap(imageUri, maxDimension = if (deepLensMode) 2200 else 1800)
             val bitmap = decodedBitmap
             if (bitmap != null) {
                 val inputImage = InputImage.fromBitmap(bitmap, 0)
@@ -113,7 +102,8 @@ class ScreenOcrEngine(
                     autoDetectSourceLanguage = autoDetectSourceLanguage,
                     scanMode = ScreenScanMode.AUTO,
                     isAreaCrop = false,
-                    digitalBlurBoost = digitalBlurBoost
+                    digitalBlurBoost = digitalBlurBoost || deepLensMode,
+                    deepLensMode = deepLensMode
                 )
             } else {
                 val inputImage = InputImage.fromFilePath(context, imageUri)
@@ -129,7 +119,8 @@ class ScreenOcrEngine(
                     autoDetectSourceLanguage = autoDetectSourceLanguage,
                     scanMode = ScreenScanMode.AUTO,
                     isAreaCrop = false,
-                    digitalBlurBoost = digitalBlurBoost
+                    digitalBlurBoost = digitalBlurBoost || deepLensMode,
+                    deepLensMode = deepLensMode
                 )
             }
         } catch (e: Exception) {
@@ -151,7 +142,8 @@ class ScreenOcrEngine(
         autoDetectSourceLanguage: Boolean = true,
         scanMode: ScreenScanMode = ScreenScanMode.AUTO,
         cropNormalizedRect: RectF? = null,
-        digitalBlurBoost: Boolean = true
+        digitalBlurBoost: Boolean = true,
+        deepLensMode: Boolean = false
     ): Result<ScreenScanResult> = withContext(Dispatchers.IO) {
         var croppedBitmap: Bitmap? = null
         try {
@@ -184,7 +176,8 @@ class ScreenOcrEngine(
                 autoDetectSourceLanguage = autoDetectSourceLanguage,
                 scanMode = scanMode,
                 isAreaCrop = isCrop,
-                digitalBlurBoost = digitalBlurBoost
+                digitalBlurBoost = digitalBlurBoost || deepLensMode,
+                deepLensMode = deepLensMode
             )
 
             // Remap cropped normalized coordinates back onto full-screen coordinates
@@ -226,7 +219,8 @@ class ScreenOcrEngine(
         autoDetectSourceLanguage: Boolean,
         scanMode: ScreenScanMode,
         isAreaCrop: Boolean,
-        digitalBlurBoost: Boolean
+        digitalBlurBoost: Boolean,
+        deepLensMode: Boolean = false
     ): Result<ScreenScanResult> = coroutineScope {
         val recognizer = if (fallbackSourceCode == TranslateLanguage.HINDI) {
             devanagariRecognizer
@@ -241,7 +235,7 @@ class ScreenOcrEngine(
             if (bitmap != null && scanMode != ScreenScanMode.EN_TO_BN) {
                 bengaliOcrEngine.recognizeBengaliDetailed(
                     sourceBitmap = bitmap,
-                    aggressiveBlurRescue = isAreaCrop,
+                    aggressiveBlurRescue = isAreaCrop || deepLensMode,
                     enableDigitalEnhancement = digitalBlurBoost
                 )
             } else {
@@ -260,7 +254,7 @@ class ScreenOcrEngine(
         val needsMlBlurRescue = bitmap != null &&
             digitalBlurBoost &&
             scanMode != ScreenScanMode.BN_TO_EN &&
-            (isAreaCrop || initialMlCandidates.size <= 3 || hasFragmentedBlurryBlocks(initialMlCandidates))
+            (deepLensMode || isAreaCrop || initialMlCandidates.size <= 3 || hasFragmentedBlurryBlocks(initialMlCandidates))
 
         val rescuedMlCandidates = if (needsMlBlurRescue && bitmap != null) {
             mlUsedRescue = true
@@ -268,7 +262,7 @@ class ScreenOcrEngine(
                 src = bitmap,
                 minWidthForSharpness = 1360,
                 maxDimension = 2048,
-                sharpenStrength = 1.75f,
+                sharpenStrength = 1.25f,
                 contrastStretch = true,
                 invertIfDark = true
             )
@@ -285,14 +279,14 @@ class ScreenOcrEngine(
                 }
             }
 
-            if (pass1Rescued.isEmpty() && initialMlCandidates.isEmpty()) {
-                // Sauvola adaptive binarization rescue when severely blurry/faint
+            if (deepLensMode || (pass1Rescued.isEmpty() && initialMlCandidates.isEmpty())) {
+                // Sauvola adaptive binarization rescue when severely blurry/faint or in deep lens scan
                 val sauvolaBmp = OcrImageEnhancer.enhanceAdaptiveBinarized(
                     src = bitmap,
                     minWidthForSharpness = 1440,
                     maxDimension = 2048
                 )
-                try {
+                val sauvolaRescued = try {
                     val sW = sauvolaBmp.width.coerceAtLeast(1)
                     val sH = sauvolaBmp.height.coerceAtLeast(1)
                     val sVision = recognizer.process(InputImage.fromBitmap(sauvolaBmp, 0)).await()
@@ -304,6 +298,7 @@ class ScreenOcrEngine(
                         sauvolaBmp.recycle()
                     }
                 }
+                mergeMlKitCandidates(pass1Rescued, sauvolaRescued)
             } else {
                 pass1Rescued
             }
@@ -311,7 +306,21 @@ class ScreenOcrEngine(
             emptyList()
         }
 
-        val mergedMlCandidates = mergeMlKitCandidates(initialMlCandidates, rescuedMlCandidates)
+        var mergedMlCandidates = mergeMlKitCandidates(initialMlCandidates, rescuedMlCandidates)
+
+        // Try Devanagari script recognizer in Deep Lens mode or when Latin + Bengali found nothing
+        if ((deepLensMode || (mergedMlCandidates.isEmpty() && bengaliBlocks.isEmpty())) &&
+            fallbackSourceCode != TranslateLanguage.HINDI &&
+            scanMode == ScreenScanMode.AUTO
+        ) {
+            val devanagariVision = runCatching { devanagariRecognizer.process(inputImage).await() }.getOrNull()
+            if (devanagariVision != null) {
+                val devCandidates = extractTightMlKitCandidates(devanagariVision, imgW, imgH)
+                if (devCandidates.isNotEmpty()) {
+                    mergedMlCandidates = mergeMlKitCandidates(mergedMlCandidates, devCandidates)
+                }
+            }
+        }
 
         val candidates = mutableListOf<CandidateOcrBlock>()
 
@@ -604,8 +613,8 @@ class ScreenOcrEngine(
                 merged.add(cand)
             } else {
                 val existing = merged[matchIdx]
-                val candLetters = cand.text.count { it.isLetterOrDigit() }
-                val existLetters = existing.text.count { it.isLetterOrDigit() }
+                val candLetters = cand.text.count { it.isLetter() }
+                val existLetters = existing.text.count { it.isLetter() }
                 if (candLetters > existLetters + 3) {
                     merged[matchIdx] = cand
                 }
@@ -626,17 +635,30 @@ class ScreenOcrEngine(
         return intersection / min(areaA, areaB)
     }
 
-    private fun isOverlayNoise(text: String): Boolean {
+    internal fun isOverlayNoise(text: String): Boolean {
         val trimmed = text.trim()
         if (trimmed.length <= 1) return true
         if (trimmed.equals("AA Lens", ignoreCase = true)) return true
         if (trimmed.startsWith("AA Lens •", ignoreCase = true)) return true
         if (trimmed.equals("Hold any box for original", ignoreCase = true)) return true
-        // Skip pure status-bar clock or battery percentage
+        // Skip pure status-bar clock, battery percentage, or pure numbers like 1234.....
         if (trimmed.matches(Regex("^\\d{1,2}:\\d{2}(\\s?[APap][Mm])?$"))) return true
         if (trimmed.matches(Regex("^\\d{1,3}%$"))) return true
-        val hasReadableChar = trimmed.any { it.isLetter() || it in '\u0980'..'\u09FF' }
-        return !hasReadableChar
+
+        val letters = trimmed.count {
+            it.isLetter() ||
+                it in '\u0980'..'\u09FF' ||
+                it in '\u0900'..'\u097F' ||
+                it in '\u0600'..'\u06FF'
+        }
+        if (letters < 2) return true
+
+        val digits = trimmed.count { it.isDigit() || it in '\u09E6'..'\u09EF' }
+        val nonSpace = trimmed.count { !it.isWhitespace() }.coerceAtLeast(1)
+        if (digits > letters && letters < 4) return true
+        if (letters.toFloat() / nonSpace.toFloat() < 0.38f) return true
+
+        return false
     }
 
     private suspend fun detectBlockLanguage(
@@ -644,16 +666,11 @@ class ScreenOcrEngine(
         isBijoy: Boolean,
         fallback: String
     ): String {
-        if (isBijoy || BijoyConverter.containsBengaliUnicode(normalizedText)) {
-            return TranslateLanguage.BENGALI
-        }
-        return try {
-            val tag = languageIdentifier.identifyLanguage(normalizedText).await()
-            val mapped = TranslateLanguage.fromLanguageTag(tag)
-            if (tag != "und" && mapped != null) mapped else fallback
-        } catch (_: Exception) {
-            fallback
-        }
+        return LanguageDetectionHelper.detectLanguage(
+            text = normalizedText,
+            autoDecodeBijoy = isBijoy,
+            fallback = fallback
+        )
     }
 
     private fun decodeSampledBitmap(uri: Uri, maxDimension: Int): Bitmap? {
@@ -720,5 +737,15 @@ class ScreenOcrEngine(
 
     fun release() {
         bengaliOcrEngine.release()
+    }
+
+    companion object {
+        private val latinRecognizer by lazy {
+            TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+        }
+
+        private val devanagariRecognizer by lazy {
+            TextRecognition.getClient(DevanagariTextRecognizerOptions.Builder().build())
+        }
     }
 }

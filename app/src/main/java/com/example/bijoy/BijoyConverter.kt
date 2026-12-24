@@ -7,19 +7,25 @@ package com.example.bijoy
  */
 object BijoyConverter {
 
-    private val bijoyGlyphMarkers = setOf(
-        '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', 'Ž', '‘', '’', '“', '”', '•', '–', '—',
-        '˜', '™', 'š', '›', 'œ', 'ž', 'Ÿ', '¡', '¢', '£', '¤', '¥', '¦', '§', '¨',
-        '©', 'ª', '«', '¬', '®', '¯', '°', '±', '²', '³', '´', 'µ', '¶', '·', '¸',
-        '¹', 'º', '»', '¼', '½', '¾', '¿', 'À', 'Á', 'Â', 'Ã', 'Ä', 'Å', 'Æ', 'Ç',
-        'È', 'É', 'Ê', 'Ë', 'Ì', 'Í', 'Î', 'Ï', 'Ð', 'Ñ', 'Ò', 'Ó', 'Ô', 'Õ', 'Ö',
-        '×', 'Ø', 'Ù', 'Ú', 'Û', 'Ü', 'Ý', 'Þ', 'ß', 'à', 'á', 'â', 'ã', 'ä', 'å',
-        'æ', 'ç', 'è', 'é', 'ê', 'ë', 'ì', 'í', 'î', 'ï', 'ð', 'ñ', 'ò', 'ó', 'ô',
-        'õ', 'ö', '÷', 'ø', 'ù', 'ú', 'û', 'ü', 'ý', 'þ', 'ÿ', '„', '…', '‚', 'ƒ'
+    private val unambiguousBijoyMarkers = setOf(
+        '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', 'Ž', 'š', '›', 'Ÿ', 'ÿ', 'Ö'
+    )
+
+    private val extendedBijoyMarkers = setOf(
+        '¡', '¢', '¤', '¦', '¨', 'ª', '¬', '®', '¯', 'µ', '¶', '·', '¸', '¹', 'º',
+        'À', 'Á', 'Â', 'Ã', 'Ä', 'Å', 'Æ', 'Ç', 'È', 'É', 'Ê', 'Ë', 'Ì', 'Í', 'Î', 'Ï',
+        'Ð', 'Ñ', 'Ò', 'Ó', 'Ô', 'Õ', 'Ø', 'Ù', 'Ú', 'Û', 'Ü', 'Ý', 'Þ', 'ß',
+        'à', 'â', 'ã', 'ä', 'å', 'æ', 'ç', 'è', 'ê', 'ë', 'ì', 'î', 'ï', 'ð', 'ñ',
+        'ò', 'ô', 'õ', 'ö', 'ø', 'ù', 'û', 'ü', 'ý', 'þ'
+    )
+
+    private val commonEnglishStopWords = setOf(
+        "the", "and", "for", "with", "this", "that", "from", "are", "was", "you",
+        "not", "have", "can", "will", "app", "screen", "translate", "detect", "word", "words"
     )
 
     private val bijoySignatureRegex = Regex(
-        "(Avwg|Avgvi|evsjv|‡Zvg|†Zvg|fv‡jv|cÖ|wkÿ|Kg©|weÁ|wKš‘|Zzwg|Avgiv|†mvbvi|†`k|‡`k)"
+        "(Avwg|Avgvi|evsjv|‡Zvg|†Zvg|fv‡jv|cÖ|wkÿ|Kg©|weÁ|wKš‘|Zzwg|Avgiv|†mvbvi|†`k|‡`k|¯’|¯‘|¯\\^|¯‹|¯ú|¯Í|¯§|¯—|š‘|š’|ší)"
     )
 
     fun containsBengaliUnicode(text: String): Boolean {
@@ -28,18 +34,28 @@ object BijoyConverter {
 
     /**
      * Heuristic detector to distinguish Bijoy ANSI strings (like "Avgvi †mvbvi evsjv")
-     * from plain English or Unicode Bengali.
+     * from plain English, punctuation (smart quotes/bullets/copyright), or Unicode Bengali.
      */
     fun isLikelyBijoyAnsi(text: String): Boolean {
         if (text.isBlank() || containsBengaliUnicode(text)) return false
-        if (text.any { it in bijoyGlyphMarkers }) return true
+        if (text.any { it in unambiguousBijoyMarkers }) return true
         if (bijoySignatureRegex.containsMatchIn(text)) return true
 
-        // Check for Bijoy kar/consonant combinations (e.g. "evsjv", "Avwg", "Kiv")
-        // where uppercase Bijoy consonants mix inside lowercase words with 'v' (া), 'w' (ি), 'y' (ু), 'x' (ী).
-        val words = text.trim().split(Regex("\\s+"))
+        // Extended markers (like ©, ¯, à..þ) count only when directly inside a Bijoy-like token
+        val tokens = text.trim().split(Regex("\\s+"))
+        val hasEmbeddedExtendedMarker = tokens.any { token ->
+            token.length >= 2 &&
+                token.any { it in extendedBijoyMarkers || it == '©' } &&
+                token.any { it in 'A'..'Z' || it in 'a'..'z' }
+        }
+        if (hasEmbeddedExtendedMarker) return true
+
+        val lowerWords = tokens.map { it.lowercase().trim(',', '.', '!', '?', ':', ';') }
+        if (lowerWords.count { it in commonEnglishStopWords } >= 1) return false
+
+        // Check for pure-ASCII Bijoy kar/consonant combinations (e.g. "evsjv", "Avwg", "Kiv")
         var bijoyLikeWords = 0
-        for (word in words) {
+        for (word in tokens) {
             if (word.length >= 3) {
                 val hasInternalUpper = word.drop(1).any { it in 'A'..'Z' && it != 'I' }
                 val hasBijoyKar = word.any { it in charArrayOf('v', 'w', 'x', 'y', 'z', '`', '_') }
@@ -48,7 +64,7 @@ object BijoyConverter {
                 }
             }
         }
-        return bijoyLikeWords > 0 && bijoyLikeWords * 2 >= words.size
+        return bijoyLikeWords > 0 && bijoyLikeWords * 2 >= tokens.size
     }
 
     // Multi-char sequences ordered longest-first for greedy replacement
